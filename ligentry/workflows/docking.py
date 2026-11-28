@@ -39,7 +39,7 @@ def _resolve_docking_plugin(engine: str = "auto"):
 
 
 def _prep_one_task(task: tuple[int, int, str, str]) -> tuple[int, int, str, str | None, str | None]:
-    """Worker function for parallel 3D ligand preparation (RDKit + Meeko)."""
+    """Worker function for parallel 3D ligand preparation (RDKit + pure Python)."""
     lig_idx, iso_idx, iso_smiles, out_pdbqt_path = task
     try:
         import ligentry.plugins  # noqa: F401
@@ -122,18 +122,24 @@ def run_docking(
             tasks: list[tuple[int, int, str, str]] = []
             for local_idx, (name, smiles) in enumerate(chunk):
                 global_idx = chunk_start + local_idx + 1
-                if enumerate_stereo:
-                    isomers, _info = enumerate_isomers(smiles, max_isomers=max_isomers)
-                else:
-                    isomers = [smiles]
                 safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+                try:
+                    if enumerate_stereo:
+                        isomers, _info = enumerate_isomers(smiles, max_isomers=max_isomers)
+                    else:
+                        isomers = [smiles]
+                    prep_error: str | None = None
+                except Exception as exc:
+                    isomers = []
+                    prep_error = str(exc)
+
                 chunk_meta.append({
                     "global_idx": global_idx,
                     "name": name,
                     "safe": safe,
                     "smiles": smiles,
                     "isomers": isomers,
-                    "errors": [],
+                    "errors": [prep_error] if prep_error else [],
                     "prepared": [],
                 })
                 for k, iso in enumerate(isomers, start=1):
