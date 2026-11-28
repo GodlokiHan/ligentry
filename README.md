@@ -9,7 +9,7 @@ Open-source desktop app for computational drug design: GPU-accelerated molecular
 ### Docking & AI Pose Rescoring
 
 - Dock small-molecule libraries into a protein target taken from the PDB. The binding pocket is defined by the ligand already bound in the crystal structure.
-- **Dual docking engines:** runs **Uni-Dock** (NVIDIA GPU batch docking) when installed or **AutoDock Vina** (CPU fallback), paired with multi-core parallel 3D conformer preparation (RDKit + Meeko) and Open Babel receptor protonation at pH 7.4.
+- **Dual docking engines:** runs **Uni-Dock** (NVIDIA GPU batch docking) when installed or **AutoDock Vina** (CPU fallback), paired with multi-core parallel 3D conformer preparation (RDKit + Meeko) and pure-Python + RDKit receptor protonation at pH 7.4 (zero external Open Babel binary required).
 - **Two-tier AI neural pose rescorer (ONNX Runtime):**
   - **CPU default model (`cpu_v1`):** bundled out of the box (~30 KB) and runs on any machine without a GPU.
   - **Optional GPU model pack (`gpu_v1`):** deeper neural interaction network installable via **Tools > AI pose rescorer models...** (or from a local `.tar.gz` release archive) for NVIDIA GPUs.
@@ -61,7 +61,7 @@ The environment file pins the versions the benchmark baseline was measured with.
 
 ## Install (Windows)
 
-Ligentry is tested on Windows (`windows-latest`, Python 3.11) across the PK/PD engine and fitting workflows, `PySide6` + `matplotlib` GUI windows, stereoisomer enumeration and ligand preparation (`rdkit`, `meeko`, `gemmi`), run/job I/O, and CPU `onnxruntime` inference.
+Ligentry is tested on Windows (`windows-latest`, Python 3.11) across the PK/PD engine and fitting workflows, `PySide6` + `matplotlib` GUI windows, pure-Python + RDKit receptor preparation, stereoisomer enumeration and ligand preparation (`rdkit`, `meeko`, `gemmi`), run/job I/O, and CPU `onnxruntime` inference.
 
 ### 1. Create a Python 3.11 Environment & Install Dependencies
 
@@ -95,8 +95,8 @@ pip install --no-build-isolation --no-deps -e .
 
 ### 2. Optional 3D Viewer & External Docking Binaries on Windows
 
-- **Interactive 3D molecular viewer (`pyvista`):** If you want the embedded 3D pocket/pose viewer in the main GUI window, also install `pyvista` (`pip install pyvista`). Without `pyvista`, PK/PD simulation, fitting, Help/Web windows, and offline docking pipelines still work.
-- **External docking & receptor prep binaries:** To run full live docking jobs on Windows, ensure AutoDock Vina (`vina.exe`) or Uni-Dock and Open Babel (`obabel.exe`) are installed and available on your system `PATH` (for example via Conda/Micromamba `conda-forge` packages or official Windows releases).
+- **Interactive 3D molecular viewer (`pyvista`):** If you want the embedded 3D pocket/pose viewer in the main GUI window, also install `pyvista` (`pip install pyvista`). Without `pyvista`, PK/PD simulation, fitting, Help/Web windows, receptor/ligand prep, and offline docking pipelines still work.
+- **External docking binary:** Receptor preparation runs natively in Python + RDKit with no external Open Babel binary required. To run full live docking jobs on Windows, ensure AutoDock Vina (`vina.exe`) or Uni-Dock is installed and available on your system `PATH` (for example via Conda/Micromamba `conda-forge` packages or official Windows releases).
 - **AI Rescorer Models:** The bundled `cpu_v1` ONNX model runs out of the box via `onnxruntime` (`CPUExecutionProvider`). Any downloaded model packs are stored under `%LOCALAPPDATA%\ligentry\models`.
 
 ### 3. Launching & Headless Execution on Windows
@@ -219,7 +219,7 @@ ligentry/
   core/        plugin interface, registry, and AI model tier manager
   data/        PDB and ChEMBL access
   models/      bundled CPU default ONNX pose rescorer (cpu_v1)
-  plugins/     receptor prep (Open Babel), ligand prep (RDKit + Meeko),
+  plugins/     receptor prep (pure Python + RDKit), ligand prep (RDKit + Meeko),
                docking (AutoDock Vina & Uni-Dock GPU), AI neural pose rescorer
   workflows/   docking, redocking, benchmark
   gui/         docking window, 3D viewer, background docking job, AI models dialog,
@@ -256,14 +256,14 @@ Each script ends with `ALL PASSED`, `Summary: 0 failed`, or a count such as `134
 
 - **PK/PD scripts:** `test_pkpd`, `test_twocomp`, `test_effect`, `test_effect_compartment`, `test_observations`, `test_residuals`, `test_effect_residuals`, `test_pkpd_workflow`, `test_joint_fit`, `test_infusion_tlag`, `test_pkpd_window`, and `test_pkpd_window_delayed`. They need only NumPy and SciPy, apart from the two window tests, which also need `PySide6` and `matplotlib`.
 - **Help & GUI scripts:** `test_help` (manual, search, web helpers, and guide logic; no Qt) and `test_help_gui` (Help window, guide dialog, and Help menus, offscreen; skips `pyvista` main-window checks if `pyvista` is not installed). To test the embedded web view as well, set `LIGENTRY_TEST_WEB=1`.
-- **Docking, stereo & model manager scripts:** `test_runio`, `test_job`, `test_stereo` (requires `rdkit`, `meeko`, and `gemmi`; mocks Vina and receptor prep), and `test_model_manager` (verifies `LOCALAPPDATA` / `XDG_DATA_HOME` model paths, SHA-256 checksums, and archive extraction).
+- **Docking, stereo & model manager scripts:** `test_receptor_prep` (verifies pure-Python + RDKit receptor PDBQT preparation with zero external Open Babel binary), `test_runio`, `test_job`, `test_stereo` (requires `rdkit`, `meeko`, and `gemmi`; mocks Vina), and `test_model_manager` (verifies `LOCALAPPDATA` / `XDG_DATA_HOME` model paths, SHA-256 checksums, and archive extraction).
 
 ## Roadmap
 
 - PK/PD: extravascular routes beyond oral, transit-compartment absorption, SBML import.
 - Docking: native PDBQT domain fine-tuning for the neural pose rescorer (aimed at `1HSG` and `4DFR`), OpenMM pose refinement, a protonation step if it improves the full benchmark, command-line flags for stereoisomer options.
 - Protein-structure workflows.
-- Replace the Open Babel subprocess with a pure-Python route, and expand Windows packaging/installer options.
+- Expand Windows packaging and standalone installer options.
 
 ## Privacy
 
@@ -271,4 +271,4 @@ ligentry has no usage tracking. It contacts the network only when you run dockin
 
 ## License and credits
 
-Ligentry is released under the Apache-2.0 license (see `LICENSE`). It builds on AutoDock Vina, Uni-Dock, RDKit, Meeko, Open Babel, PySide6, PyVista, VTK, NumPy, SciPy, PyTorch, ONNX Runtime, Matplotlib, and the RCSB PDB and ChEMBL databases. Each has its own license, so check them before redistributing a bundled copy.
+Ligentry is released under the Apache-2.0 license (see `LICENSE`). It builds on AutoDock Vina, Uni-Dock, RDKit, Meeko, PySide6, PyVista, VTK, NumPy, SciPy, PyTorch, ONNX Runtime, Matplotlib, and the RCSB PDB and ChEMBL databases. Each has its own license, so check them before redistributing a bundled copy.
