@@ -97,6 +97,7 @@ def _rewrite_ranked_pdbqt(
 class PoseRescorer(Plugin):
     name = "pose_rescorer"
     description = "Neural pose rescorer (ONNX Runtime, CPU default + optional GPU pack)"
+    required_packages = ("onnxruntime",)
 
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
         receptor_path = Path(inputs["receptor_pdbqt"])

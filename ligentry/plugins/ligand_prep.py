@@ -348,6 +348,7 @@ def mol_to_pdbqt_str(mol_h, conf_id: int = 0, resname: str = "LIG") -> str:
 class LigandPrep(Plugin):
     name = "ligand_prep"
     description = "SMILES -> protonated 3D conformer -> PDBQT string (pure Python + RDKit)"
+    required_packages = ("rdkit",)
 
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
         from rdkit import Chem

@@ -11,6 +11,7 @@ from ligentry.core.plugin import Plugin, register
 class VinaDocking(Plugin):
     name = "vina"
     description = "AutoDock Vina docking of one ligand into a prepared receptor"
+    required_packages = ("vina",)
 
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
         from vina import Vina

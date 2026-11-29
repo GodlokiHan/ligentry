@@ -529,6 +529,7 @@ class ReceptorPrep(Plugin):
     name = "receptor_prep"
     description = "Protein PDB -> rigid PDBQT with hydrogens at pH 7.4 (pure Python + RDKit)"
     required_executables: Tuple[str, ...] = ()
+    required_packages = ("rdkit",)
 
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
         src = Path(inputs["receptor_pdb"])

@@ -5,6 +5,7 @@ registry, so adding or swapping a tool never touches the core.
 """
 from __future__ import annotations
 
+import importlib.util
 import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -15,9 +16,18 @@ class Plugin(ABC):
     name: str = ""
     description: str = ""
     required_executables: tuple[str, ...] = ()
+    required_packages: tuple[str, ...] = ()
 
     def missing_executables(self) -> list[str]:
         return [exe for exe in self.required_executables if shutil.which(exe) is None]
+
+    def missing_packages(self) -> list[str]:
+        return [pkg for pkg in self.required_packages if importlib.util.find_spec(pkg) is None]
+
+    def missing_dependencies(self) -> list[str]:
+        missing = [f"executable '{exe}'" for exe in self.missing_executables()]
+        missing.extend(f"python package '{pkg}'" for pkg in self.missing_packages())
+        return missing
 
     @abstractmethod
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
@@ -39,13 +49,20 @@ def get_plugin(name: str) -> Plugin:
     if name not in _REGISTRY:
         raise KeyError(f"Unknown plugin '{name}'. Available: {sorted(_REGISTRY)}")
     plugin = _REGISTRY[name]
-    missing = plugin.missing_executables()
-    if missing:
-        raise RuntimeError(
-            f"Plugin '{name}' needs executables not found on PATH: {', '.join(missing)}"
-        )
+    missing_exes = plugin.missing_executables()
+    missing_pkgs = plugin.missing_packages()
+    if missing_exes or missing_pkgs:
+        parts: list[str] = []
+        if missing_exes:
+            parts.append(f"executables not found on PATH: {', '.join(missing_exes)}")
+        if missing_pkgs:
+            parts.append(
+                f"Python packages not installed: {', '.join(missing_pkgs)} "
+                f"(install with pip or conda/micromamba)"
+            )
+        raise RuntimeError(f"Plugin '{name}' is unavailable — " + "; ".join(parts))
     return plugin
 
 
 def list_plugins() -> list[tuple[str, str, list[str]]]:
-    return [(p.name, p.description, p.missing_executables()) for p in _REGISTRY.values()]
+    return [(p.name, p.description, p.missing_dependencies()) for p in _REGISTRY.values()]

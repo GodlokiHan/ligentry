@@ -96,7 +96,7 @@ pip install --no-build-isolation --no-deps -e .
 ### 2. Optional 3D Viewer & External Docking Binaries on Windows
 
 - **Interactive 3D molecular viewer (`pyvista`):** If you want the embedded 3D pocket/pose viewer in the main GUI window, also install `pyvista` (`pip install pyvista`). Without `pyvista`, PK/PD simulation, fitting, Help/Web windows, receptor/ligand prep, and offline docking pipelines still work.
-- **External docking binary:** Both receptor and ligand PDBQT preparation run natively in Python + RDKit with no external Open Babel or Meeko binaries required. To run full live docking jobs on Windows, ensure AutoDock Vina (`vina.exe`) or Uni-Dock is installed and available on your system `PATH` (for example via Conda/Micromamba `conda-forge` packages or official Windows releases).
+- **Docking engines:** Both receptor and ligand PDBQT preparation run natively in Python + RDKit with no external Open Babel or Meeko binaries required. For CPU docking, install the Python `vina` package (`pip install vina` or `conda-forge` `vina`). For NVIDIA GPU batch docking, install Uni-Dock (`unidock.exe`) and ensure it is on your `PATH`.
 - **AI Rescorer Models:** The bundled `cpu_v1` ONNX model runs out of the box via `onnxruntime` (`CPUExecutionProvider`). Any downloaded model packs are stored under `%LOCALAPPDATA%\ligentry\models`.
 
 ### 3. Launching & Headless Execution on Windows
