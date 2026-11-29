@@ -13,14 +13,16 @@ from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QStyle,
-    QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter, QStyle,
+    QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from ligentry.core.model_manager import get_model_status
 from ligentry.gui import help_menu, runio
 from ligentry.gui.models_dialog import AIModelsDialog
+from ligentry.gui.pkpd_window import PKPDWindow
+from ligentry.gui.theme import apply_theme
 from ligentry.gui.viewer import MolViewer
 
 _PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]")  # "[3/20] name" from the docking log
@@ -63,6 +65,7 @@ class MainWindow(QMainWindow):
         self.total = 0
         self.failed = False
 
+        # ---- Target & Ligands card --------------------------------------------
         self.pdb_edit = QLineEdit("1HSG")
         self.chembl_edit = QLineEdit("CHEMBL243")
         self.n_spin = QSpinBox()
@@ -74,7 +77,7 @@ class MainWindow(QMainWindow):
             "Or paste ligands, one per line: SMILES [name]\n"
             "(used when ChEMBL target and Library file are empty)"
         )
-        self.smiles_edit.setMaximumHeight(95)
+        self.smiles_edit.setMaximumHeight(85)
 
         self.lib_file_label = QLabel("None")
         self.lib_file_label.setWordWrap(True)
@@ -91,6 +94,15 @@ class MainWindow(QMainWindow):
         lib_row.addWidget(self.load_lib_btn)
         lib_row.addWidget(self.clear_lib_btn)
 
+        target_box = QGroupBox("Target & Ligands")
+        target_form = QFormLayout(target_box)
+        target_form.addRow("PDB ID (bound ligand)", self.pdb_edit)
+        target_form.addRow("ChEMBL target", self.chembl_edit)
+        target_form.addRow("Library file", lib_row)
+        target_form.addRow("Max ligands", self.n_spin)
+        target_form.addRow("Ligand SMILES", self.smiles_edit)
+
+        # ---- Docking & AI Settings card ---------------------------------------
         self.engine_combo = QComboBox()
         self.engine_combo.addItem("Auto (GPU Uni-Dock if installed, else CPU Vina)", "auto")
         self.engine_combo.addItem("Uni-Dock (NVIDIA GPU batch)", "unidock")
@@ -123,32 +135,31 @@ class MainWindow(QMainWindow):
         self.rescore_check.toggled.connect(self.device_combo.setEnabled)
 
         self.out_edit = QLineEdit("runs/gui")
+
+        settings_box = QGroupBox("Docking & AI Settings")
+        settings_form = QFormLayout(settings_box)
+        settings_form.addRow("Docking engine", self.engine_combo)
+        settings_form.addRow("Exhaustiveness", self.exh_spin)
+        settings_form.addRow("Stereoisomers", self.stereo_check)
+        settings_form.addRow("Max isomers", self.iso_spin)
+        settings_form.addRow("AI rescoring", self.rescore_check)
+        settings_form.addRow("AI device", self.device_combo)
+        settings_form.addRow("Output folder", self.out_edit)
+
+        # ---- Run controls & progress ------------------------------------------
         self.run_btn = QPushButton("Run docking")
+        self.run_btn.setProperty("variant", "primary")
         self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setProperty("variant", "danger")
         self.stop_btn.setToolTip(
             "Finish the current docking batch/step, keep the results so far and stop"
         )
         self.stop_btn.setEnabled(False)
 
-        form = QFormLayout()
-        form.addRow("PDB ID (with bound ligand)", self.pdb_edit)
-        form.addRow("ChEMBL target", self.chembl_edit)
-        form.addRow("Library file", lib_row)
-        form.addRow("Max ligands", self.n_spin)
-        form.addRow("Ligand SMILES", self.smiles_edit)
-        form.addRow("Docking engine", self.engine_combo)
-        form.addRow("Exhaustiveness", self.exh_spin)
-        form.addRow("Stereoisomers", self.stereo_check)
-        form.addRow("Max isomers per ligand", self.iso_spin)
-        form.addRow("AI rescoring", self.rescore_check)
-        form.addRow("AI device", self.device_combo)
-        form.addRow("Output folder", self.out_edit)
-
         buttons = QHBoxLayout()
         buttons.addWidget(self.run_btn, 3)
         buttons.addWidget(self.stop_btn, 1)
 
-        # progress, timers, CPU meter
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -167,8 +178,10 @@ class MainWindow(QMainWindow):
         self.cpu_bar.setFormat("CPU %p%")
         self.cpu_bar.setAlignment(Qt.AlignCenter)
 
+        # ---- Results table & log ----------------------------------------------
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
+        self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(
@@ -182,32 +195,61 @@ class MainWindow(QMainWindow):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
-        self.log.setMaximumHeight(150)
+        self.log.setMaximumHeight(130)
 
-        left = QWidget()
-        lay = QVBoxLayout(left)
-        lay.addLayout(form)
-        lay.addLayout(buttons)
-        lay.addWidget(self.progress)
-        lay.addLayout(times)
-        lay.addWidget(self.cpu_bar)
-        lay.addWidget(self.table, 1)
-        lay.addWidget(self.log)
+        # Scrollable left config sidebar
+        sidebar_content = QWidget()
+        sidebar_lay = QVBoxLayout(sidebar_content)
+        sidebar_lay.setContentsMargins(6, 6, 6, 6)
+        sidebar_lay.addWidget(target_box)
+        sidebar_lay.addWidget(settings_box)
+        sidebar_lay.addLayout(buttons)
+        sidebar_lay.addWidget(self.progress)
+        sidebar_lay.addLayout(times)
+        sidebar_lay.addWidget(self.cpu_bar)
+        sidebar_lay.addStretch(1)
 
+        sidebar = QScrollArea()
+        sidebar.setWidgetResizable(True)
+        sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar.setWidget(sidebar_content)
+        sidebar.setMinimumWidth(420)
+
+        # Right side: 3D viewer on top, results table + log below
         self.viewer = MolViewer(self)
         viewer_widget = self.viewer if isinstance(self.viewer, QWidget) else self.viewer.interactor
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(left)
-        splitter.addWidget(viewer_widget)
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 3)
-        self.setCentralWidget(splitter)
+        bottom_panel = QWidget()
+        bottom_lay = QVBoxLayout(bottom_panel)
+        bottom_lay.setContentsMargins(4, 4, 4, 4)
+        bottom_lay.addWidget(self.table, 1)
+        bottom_lay.addWidget(self.log)
+
+        right_splitter = QSplitter(Qt.Orientation.Vertical)
+        right_splitter.addWidget(viewer_widget)
+        right_splitter.addWidget(bottom_panel)
+        right_splitter.setStretchFactor(0, 3)
+        right_splitter.setStretchFactor(1, 2)
+
+        docking_splitter = QSplitter(Qt.Orientation.Horizontal)
+        docking_splitter.addWidget(sidebar)
+        docking_splitter.addWidget(right_splitter)
+        docking_splitter.setStretchFactor(0, 0)
+        docking_splitter.setStretchFactor(1, 1)
+
+        # ---- Workspace Tabs (Docking + embedded PK/PD Simulator) --------------
+        self.pkpd_window = PKPDWindow(self, embedded=True)
+        self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setDocumentMode(True)
+        self.workspace_tabs.addTab(docking_splitter, "Molecular Docking")
+        self.workspace_tabs.addTab(self.pkpd_window, "PK/PD Simulator")
+        self.setCentralWidget(self.workspace_tabs)
 
         self._build_actions()
         self._build_menus_and_toolbar()
 
         self.ai_badge = QLabel()
+        self.ai_badge.setProperty("role", "badge")
         self.statusBar().addPermanentWidget(self.ai_badge)
         self._refresh_badges()
         self.statusBar().showMessage("Ready")
@@ -322,8 +364,8 @@ class MainWindow(QMainWindow):
             "Re-centre the 3D view on the selected ligand",
         )
         self.act_pkpd = self._action(
-            "PK/PD simulator...", self.open_pkpd, "Ctrl+Shift+P", S.SP_ComputerIcon,
-            "Open the pharmacokinetics / pharmacodynamics simulator",
+            "PK/PD simulator", self.open_pkpd, "Ctrl+Shift+P", S.SP_ComputerIcon,
+            "Switch to the pharmacokinetics / pharmacodynamics simulator tab",
         )
         self.act_ai_models = self._action(
             "AI pose rescorer models...", self.open_ai_models, "Ctrl+Shift+M",
@@ -399,15 +441,7 @@ class MainWindow(QMainWindow):
         self._refresh_badges()
 
     def open_pkpd(self) -> None:
-        from ligentry.gui.pkpd_window import PKPDWindow
-
-        window = getattr(self, "pkpd_window", None)
-        if window is None:
-            window = PKPDWindow(self)
-            self.pkpd_window = window
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        self.workspace_tabs.setCurrentWidget(self.pkpd_window)
 
     def update_actions(self) -> None:
         has_rows = bool(self.rows)
@@ -543,6 +577,7 @@ class MainWindow(QMainWindow):
     def new_run(self) -> None:
         if self.running or not self.maybe_save():
             return
+        self.workspace_tabs.setCurrentIndex(0)
         self.rows = []
         self.refresh_table()
         self.viewer.clear()
@@ -570,6 +605,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "ligentry", str(exc))
             return
 
+        self.workspace_tabs.setCurrentIndex(0)
         self.workdir = Path(folder)
         self.pdb_id = pdb_id
         self.rows = rows
@@ -688,9 +724,9 @@ class MainWindow(QMainWindow):
     def about(self) -> None:
         QMessageBox.about(
             self, "About ligentry",
-            "ligentry: an open-source platform for docking, drug effectiveness and "
-            "protein folding simulations.\n\nDocking engines: AutoDock Vina & Uni-Dock (GPU) "
-            "+ neural pose rescorer. Chemistry: RDKit, Meeko, Open Babel.",
+            "ligentry: an open-source platform for molecular docking, AI pose rescoring, "
+            "and PK/PD simulation.\n\nDocking engines: AutoDock Vina & Uni-Dock (GPU) "
+            "+ ONNX neural pose rescorer. Chemistry: pure Python + RDKit.",
         )
 
     def closeEvent(self, event) -> None:
@@ -714,6 +750,7 @@ class MainWindow(QMainWindow):
     def start(self) -> None:
         if self.running:
             return
+        self.workspace_tabs.setCurrentIndex(0)
         pdb_id = self.pdb_edit.text().strip().upper()
         chembl = self.chembl_edit.text().strip()
         smiles_text = self.smiles_edit.toPlainText()
@@ -930,6 +967,7 @@ class MainWindow(QMainWindow):
 def main() -> int:
     help_menu.prepare_application()  # before QApplication: the Help window's web browser needs it
     app = QApplication(sys.argv)
+    apply_theme(app)
     help_menu.connect_shutdown(app)
     window = MainWindow()
     if hasattr(window.viewer, "shutdown"):

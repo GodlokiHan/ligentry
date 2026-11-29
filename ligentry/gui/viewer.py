@@ -15,9 +15,9 @@ _AD_TO_ELEMENT = {
     "HD": "H", "H": "H", "HS": "H",
 }
 _ELEMENT_COLORS = {
-    "C": (140, 200, 90), "N": (60, 90, 230), "O": (230, 60, 60),
-    "S": (230, 200, 50), "F": (100, 220, 100), "Cl": (50, 200, 50),
-    "Br": (160, 40, 40), "P": (255, 140, 0),
+    "C": (140, 210, 100), "N": (80, 130, 250), "O": (245, 80, 80),
+    "S": (240, 210, 60), "F": (100, 230, 120), "Cl": (60, 215, 70),
+    "Br": (185, 60, 60), "P": (255, 155, 30),
 }
 _DEFAULT_COLOR = (200, 120, 200)
 _BOND_MAX = 1.9  # Angstrom, heavy-atom bond cutoff
@@ -88,7 +88,7 @@ class MolViewer(QtInteractor):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._closed = False
-        self.set_background("white")
+        self.set_background("#0b1019", top="#162032")
 
     def shutdown(self) -> None:
         """Cleanly release VTK/OpenGL resources before Qt destroys the window."""
@@ -124,7 +124,7 @@ class MolViewer(QtInteractor):
                 continue
             trace = pv.lines_from_points(np.array(pts))
             self.add_mesh(
-                trace.tube(radius=0.3), color="lightsteelblue", opacity=0.45,
+                trace.tube(radius=0.3), color="#64748b", opacity=0.55,
                 smooth_shading=True,
             )
 
@@ -152,7 +152,7 @@ class MolViewer(QtInteractor):
             return
         sticks = pv.PolyData(pts)
         sticks.lines = np.array(cells)
-        self.add_mesh(sticks.tube(radius=0.07), color="dimgray")
+        self.add_mesh(sticks.tube(radius=0.07), color="#94a3b8")
 
     def _add_ligand(self, atoms, pts: np.ndarray) -> np.ndarray:
         colors = np.array(
@@ -162,7 +162,7 @@ class MolViewer(QtInteractor):
         if cells:
             bonds = pv.PolyData(pts)
             bonds.lines = np.array(cells)
-            self.add_mesh(bonds.tube(radius=0.15), color="gray")
+            self.add_mesh(bonds.tube(radius=0.15), color="#cbd5e1")
 
         cloud = pv.PolyData(pts)
         cloud["rgb"] = colors

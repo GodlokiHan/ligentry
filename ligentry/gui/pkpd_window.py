@@ -46,6 +46,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 
 from ligentry.gui import help_menu
+from ligentry.gui.theme import apply_theme
 from ligentry.pkpd import effect_workflow, joint_workflow, workflow
 from ligentry.pkpd.effect_data import EffectObservations, load_effect_observations
 from ligentry.pkpd.effect_residuals import effect_residuals_for
@@ -78,10 +79,14 @@ _FIT_ERRORS = (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgErr
 
 
 class PKPDWindow(QMainWindow):
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, embedded: bool = False) -> None:
         super().__init__(parent)
-        self.setWindowTitle("ligentry - PK/PD simulator")
-        self.resize(1300, 820)
+        self._embedded = embedded
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+        else:
+            self.setWindowTitle("ligentry - PK/PD simulator")
+            self.resize(1300, 820)
 
         self.obs: Observations | None = None
         self.eff_obs: EffectObservations | None = None
@@ -231,6 +236,7 @@ class PKPDWindow(QMainWindow):
         self.weight_combo.addItem("Proportional (relative error)", "proportional")
         self.weight_combo.addItem("None (absolute error)", "none")
         self.fit_btn = QPushButton("Fit parameters")
+        self.fit_btn.setProperty("variant", "primary")
         self.fit_btn.setEnabled(False)
         self.fit_btn.clicked.connect(self.fit_clicked)
         self.apply_btn = QPushButton("Use fitted values")
@@ -242,6 +248,7 @@ class PKPDWindow(QMainWindow):
 
         self.fit_table = QTableWidget(0, 4)
         self.fit_table.setHorizontalHeaderLabels(["Parameter", "Estimate", "Unit", "CV %"])
+        self.fit_table.setAlternatingRowColors(True)
         self.fit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.fit_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.fit_table.setMaximumHeight(140)
@@ -297,6 +304,7 @@ class PKPDWindow(QMainWindow):
             "the parameters you leave unticked keep the values in the Effect box."
         )
         self.eff_fit_btn = QPushButton("Fit effect")
+        self.eff_fit_btn.setProperty("variant", "primary")
         self.eff_fit_btn.setEnabled(False)
         self.eff_fit_btn.clicked.connect(self.fit_effect_clicked)
         self.eff_apply_btn = QPushButton("Use fitted effect values")
@@ -308,6 +316,7 @@ class PKPDWindow(QMainWindow):
 
         self.eff_table = QTableWidget(0, 4)
         self.eff_table.setHorizontalHeaderLabels(["Parameter", "Estimate", "Unit", "\u00b1 SE"])
+        self.eff_table.setAlternatingRowColors(True)
         self.eff_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.eff_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.eff_table.setMaximumHeight(140)
@@ -327,6 +336,7 @@ class PKPDWindow(QMainWindow):
 
         # ---- joint PK + PD fitting -------------------------------------------------------------
         self.joint_fit_btn = QPushButton("Fit PK + PD jointly")
+        self.joint_fit_btn.setProperty("variant", "primary")
         self.joint_fit_btn.setEnabled(False)
         self.joint_fit_btn.setToolTip(
             "Simultaneously fit all ticked PK and PD parameters against both concentration "
@@ -342,6 +352,7 @@ class PKPDWindow(QMainWindow):
 
         self.joint_table = QTableWidget(0, 4)
         self.joint_table.setHorizontalHeaderLabels(["Parameter", "Estimate", "Unit", "Uncertainty"])
+        self.joint_table.setAlternatingRowColors(True)
         self.joint_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.joint_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.joint_table.setMaximumHeight(160)
@@ -396,8 +407,11 @@ class PKPDWindow(QMainWindow):
         self._timer.setInterval(120)
         self._timer.timeout.connect(self.update_plot)
 
-        self.menuBar().setNativeMenuBar(False)  # keep the menu inside the window
-        help_menu.add_help_menu(self, "pkpd-overview")  # F1 opens the PK/PD manual page
+        if not embedded:
+            self.menuBar().setNativeMenuBar(False)
+            help_menu.add_help_menu(self, "pkpd-overview")  # F1 opens the PK/PD manual page
+        else:
+            self.menuBar().hide()
 
         self._structure_changed()
         self.update_plot()
@@ -535,7 +549,7 @@ class PKPDWindow(QMainWindow):
         try:
             result = workflow.simulate_inputs(inputs, min_t_end=min_t)
         except (ValueError, RuntimeError) as exc:
-            self.status_label.setStyleSheet("color: #c0392b;")
+            self.status_label.setStyleSheet("color: #f87171;")
             self.status_label.setText(f"Cannot simulate: {exc}")
             self.metrics_label.setText("")
             return
@@ -596,6 +610,7 @@ class PKPDWindow(QMainWindow):
         ratios = {"conc": 3.0, "resid": 1.0, "effect": 1.5, "eresid": 1.0}
 
         self.fig.clear()
+        self.fig.patch.set_facecolor("#0f141e")
         axes = self.fig.subplots(
             len(panels), 1, sharex=True, squeeze=False,
             gridspec_kw={"height_ratios": [ratios[p] for p in panels]},
@@ -603,45 +618,42 @@ class PKPDWindow(QMainWindow):
         ax = dict(zip(panels, axes))
 
         ax_c = ax["conc"]
-        ax_c.plot(sim.t, sim.conc, color="#1f77b4", lw=1.8, label="model")
+        ax_c.plot(sim.t, sim.conc, color="#38bdf8", lw=2.0, label="model")
         if sim.effect_conc is not None:
-            ax_c.plot(sim.t, sim.effect_conc, color="#2ca02c", lw=1.4, ls="--", label="effect site")
+            ax_c.plot(sim.t, sim.effect_conc, color="#34d399", lw=1.5, ls="--", label="effect site")
         if result.regimen.n_doses <= 40:
             for t in result.regimen.dose_times():
-                ax_c.axvline(t, color="gray", lw=0.7, ls=":")
+                ax_c.axvline(t, color="#475569", lw=0.8, ls=":")
         if self.obs is not None and len(self.obs):
-            ax_c.plot(self.obs.times, self.obs.conc, "o", color="#d62728", ms=5,
+            ax_c.plot(self.obs.times, self.obs.conc, "o", color="#f87171", ms=5,
                       label=f"data ({len(self.obs)} points)")
         ax_c.set_ylabel("Concentration (mg/L)")
         ax_c.set_ylim(bottom=0)
         ax_c.set_xlim(0, result.t_end)
-        ax_c.grid(True, alpha=0.3)
         ax_c.legend(loc="upper right")
 
         if "resid" in ax:
             ax_r = ax["resid"]
             r = resid.residual
-            ax_r.axhline(0.0, color="gray", lw=0.8)
-            ax_r.vlines(resid.times, 0.0, r, color="#d62728", lw=0.8, alpha=0.6)
-            ax_r.plot(resid.times, r, "o", color="#d62728", ms=4)
+            ax_r.axhline(0.0, color="#64748b", lw=0.9)
+            ax_r.vlines(resid.times, 0.0, r, color="#f87171", lw=0.9, alpha=0.7)
+            ax_r.plot(resid.times, r, "o", color="#f87171", ms=4)
             limit = float(np.max(np.abs(r))) * 1.25
             if limit > 0:
                 ax_r.set_ylim(-limit, limit)
             ax_r.set_ylabel("Residual\n(mg/L)")
-            ax_r.grid(True, alpha=0.3)
 
         if "effect" in ax:
             ax_e = ax["effect"]
             if sim.effect is not None:
-                ax_e.plot(sim.t, sim.effect, color="#2ca02c", lw=1.8, label="model")
+                ax_e.plot(sim.t, sim.effect, color="#34d399", lw=2.0, label="model")
             if has_eff_data:
-                ax_e.plot(self.eff_obs.times, self.eff_obs.effect, "o", color="#9467bd", ms=5,
+                ax_e.plot(self.eff_obs.times, self.eff_obs.effect, "o", color="#c084fc", ms=5,
                           label=f"data ({len(self.eff_obs)} points)")
             if sim.effect is None:
                 ax_e.text(0.02, 0.94, "Tick the Effect box to draw the model curve",
-                          transform=ax_e.transAxes, va="top", fontsize=8, color="gray")
+                          transform=ax_e.transAxes, va="top", fontsize=8, color="#94a3b8")
             ax_e.set_ylabel("Effect")
-            ax_e.grid(True, alpha=0.3)
             handles, _labels = ax_e.get_legend_handles_labels()
             if handles:
                 ax_e.legend(loc="upper right")
@@ -649,16 +661,31 @@ class PKPDWindow(QMainWindow):
         if "eresid" in ax:
             ax_er = ax["eresid"]
             er = eresid.residual
-            ax_er.axhline(0.0, color="gray", lw=0.8)
-            ax_er.vlines(eresid.times, 0.0, er, color="#9467bd", lw=0.8, alpha=0.6)
-            ax_er.plot(eresid.times, er, "o", color="#9467bd", ms=4)
+            ax_er.axhline(0.0, color="#64748b", lw=0.9)
+            ax_er.vlines(eresid.times, 0.0, er, color="#c084fc", lw=0.9, alpha=0.7)
+            ax_er.plot(eresid.times, er, "o", color="#c084fc", ms=4)
             limit = float(np.max(np.abs(er))) * 1.25
             if limit > 0:
                 ax_er.set_ylim(-limit, limit)
             ax_er.set_ylabel("Residual\n(effect)")
-            ax_er.grid(True, alpha=0.3)
 
         axes[-1].set_xlabel("Time (h)")
+
+        for a in axes:
+            a.set_facecolor("#151b26")
+            a.tick_params(colors="#cbd5e1")
+            a.xaxis.label.set_color("#e2e8f0")
+            a.yaxis.label.set_color("#e2e8f0")
+            for spine in a.spines.values():
+                spine.set_color("#2a3548")
+            a.grid(True, color="#2a3548", alpha=0.6)
+            leg = a.get_legend()
+            if leg is not None:
+                leg.get_frame().set_facecolor("#1c2433")
+                leg.get_frame().set_edgecolor("#2a3548")
+                for txt in leg.get_texts():
+                    txt.set_color("#e2e8f0")
+
         self.canvas.draw_idle()
 
     # ---- measured concentrations and fitting ------------------------------------------------
@@ -909,6 +936,7 @@ class PKPDWindow(QMainWindow):
 def main() -> int:
     help_menu.prepare_application()
     app = QApplication.instance() or QApplication(sys.argv)
+    apply_theme(app)
     help_menu.connect_shutdown(app)
     window = PKPDWindow()
     window.show()
