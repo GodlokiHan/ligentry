@@ -37,6 +37,12 @@ def main(argv: list[str] | None = None) -> int:
     dock.add_argument("--n", type=int, default=20, help="Max ligands from ChEMBL")
     dock.add_argument("--ligand-resname", help="Native ligand residue name (default: largest)")
     dock.add_argument("--exhaustiveness", type=int, default=8)
+    dock.add_argument(
+        "--engine",
+        choices=["auto", "cpu", "gpu", "vina", "unidock"],
+        default="auto",
+        help="Docking backend: auto, cpu (Vina), or gpu (Uni-Dock) (default: auto)",
+    )
     dock.add_argument("--out", type=Path, default=Path("runs/dock"))
 
     redock = sub.add_parser("redock", help="Re-dock one crystal ligand, report RMSD")
@@ -144,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         args.pdb, ligands, args.out,
         ligand_resname=args.ligand_resname,
         exhaustiveness=args.exhaustiveness,
+        engine=args.engine,
     )
 
     print(f"\nTop results (full table: {args.out / 'results.csv'})")

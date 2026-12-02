@@ -26,12 +26,32 @@ CSV_FIELDS = [
 ]
 
 
-def _resolve_docking_plugin(engine: str = "auto"):
+def _is_on_battery() -> bool:
+    """Return True if running on battery power (unplugged)."""
+    try:
+        import psutil
+
+        bat = psutil.sensors_battery()
+        if bat is not None and bat.power_plugged is False:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_docking_plugin(engine: str = "auto", *, prefer_cpu_on_battery: bool = False):
     pref = engine.lower().strip()
-    if pref == "vina":
+    if pref in ("cpu", "vina"):
         return get_plugin("vina"), "vina"
-    if pref == "unidock":
+    if pref in ("gpu", "unidock"):
         return get_plugin("unidock"), "unidock"
+
+    if prefer_cpu_on_battery and _is_on_battery():
+        try:
+            return get_plugin("vina"), "vina"
+        except Exception:
+            pass
+
     try:
         return get_plugin("unidock"), "unidock"
     except Exception:
@@ -84,7 +104,9 @@ def run_docking(
     )
 
     receptor = get_plugin("receptor_prep").run({"receptor_pdb": str(pocket.receptor_pdb)}, workdir)
-    docker, active_engine = _resolve_docking_plugin(engine)
+    docker, active_engine = _resolve_docking_plugin(
+        engine, prefer_cpu_on_battery=(engine.lower().strip() == "auto")
+    )
     log.info("Docking engine: %s", active_engine)
 
     rescorer = None
