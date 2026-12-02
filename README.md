@@ -9,19 +9,20 @@ Open-source desktop app for computational drug design: GPU-accelerated molecular
 ### Docking & AI Pose Rescoring
 
 - Dock small-molecule libraries into a protein target taken from the PDB. The binding pocket is defined by the ligand already bound in the crystal structure.
-- **Dual docking engines:** runs **Uni-Dock** (NVIDIA GPU batch docking) when installed or **AutoDock Vina** (CPU fallback), paired with multi-core parallel 3D conformer and PDBQT preparation (pure Python + RDKit) and pure-Python + RDKit receptor protonation at pH 7.4 (zero external Meeko or Open Babel binaries required).
+- **Dual docking engines with CPU/GPU switching:** runs **Uni-Dock** (NVIDIA GPU batch docking) or **AutoDock Vina** (CPU docking), selectable via `--engine` (`auto`, `cpu`, `gpu`, `vina`, `unidock`) or the GUI dropdown. In `auto` mode, Ligentry automatically prefers CPU Vina when running unplugged on battery power. Paired with multi-core parallel 3D conformer and PDBQT preparation (pure Python + RDKit) and pure-Python + RDKit receptor protonation at pH 7.4 (zero external Meeko or Open Babel binaries required).
 - **Two-tier AI neural pose rescorer (ONNX Runtime):**
   - **CPU default model (`cpu_v1`):** bundled out of the box (~30 KB) and runs on any machine without a GPU.
   - **Optional GPU model pack (`gpu_v1`):** deeper neural interaction network installable via **Tools > AI pose rescorer models...** (or from a local `.tar.gz` release archive) for NVIDIA GPUs.
   - Re-ranks candidate poses by predicted native-pose probability (`ai_pose_score`) and estimates binding affinity (`pred_pkd`) alongside Vina scores (`vina_score_kcal_mol`).
 - **Flexible ligand sources:** fetch known actives from ChEMBL, load large `.smi` / `.csv` ligand libraries directly from disk (up to **100,000 ligands**), or paste SMILES strings.
-- Ranked results table, an interactive 3D view of the pose in its pocket, per-ligand notes, and save/open/export of whole runs.
+- **Unified dark scientific workspace:** switch seamlessly between **Molecular Docking** and **PK/PD Simulator** tabs inside the main window, inspect docked complexes in the built-in lightweight 3D viewer (protein Cα backbone, pocket sticks, and CPK-colored ligand pose with orbit/pan/zoom), edit per-ligand notes, and save/open/export runs.
 - Unspecified stereocentres are expanded into explicit stereoisomers (capped, reproducible), and the best-scoring isomer represents each ligand.
 - Docking runs in a separate process, so the window stays responsive and **Stop** keeps everything finished so far.
 - A redocking benchmark re-docks crystal ligands from known complexes and measures heavy-atom RMSD against the crystal pose.
 
 ### PK/PD simulator
 
+- Available directly inside the **PK/PD Simulator** tab of the main window or as a standalone window (`python -m ligentry.gui.pkpd_window`).
 - One- or two-compartment model (central plus an optional peripheral compartment, set by its volume V2 and the intercompartmental clearance Q).
 - Oral (with optional absorption lag time `Tlag`), intravenous (IV) bolus, or zero-order IV infusion dosing, single or repeated doses.
 - Linear (clearance) or Michaelis-Menten elimination, with either number of compartments.
@@ -52,7 +53,7 @@ pip install -e . --no-deps
 python scripts/install_launcher.py   # optional: adds "ligentry" to your application menu
 ```
 
-The environment file pins the versions the benchmark baseline was measured with. Install the Qt and VTK packages from the pip entries in that file, not from conda: the conda builds could not reach the system OpenGL on the development machine. Use `--no-deps` with `pip install -e .` so pip does not replace the pinned packages. The pip `PySide6` package includes the web engine used by the Help window's Web tab; if it is missing, pages open in your normal browser instead.
+The environment file pins the versions the benchmark baseline was measured with. Install `PySide6` from the pip entry in that file rather than conda so Qt uses your system graphics stack cleanly without extra OpenGL/VTK overhead. Use `--no-deps` with `pip install -e .` so pip does not replace the pinned packages. The pip `PySide6` package includes the web engine used by the Help window's Web tab; if it is missing, pages open in your normal browser instead.
 
 ### Optional: NVIDIA GPU Acceleration (Uni-Dock + GPU AI Rescorer)
 
@@ -61,7 +62,7 @@ The environment file pins the versions the benchmark baseline was measured with.
 
 ## Install (Windows)
 
-Ligentry is tested on Windows (`windows-latest`, Python 3.11) across the PK/PD engine and fitting workflows, `PySide6` + `matplotlib` GUI windows, pure-Python + RDKit receptor and ligand preparation (`rdkit`, `gemmi`), stereoisomer enumeration, run/job I/O, and CPU `onnxruntime` inference.
+Ligentry is tested on Windows (`windows-latest`, Python 3.11) across the PK/PD engine and fitting workflows, `PySide6` + `matplotlib` GUI windows (including the native `QPainter` 3D molecular viewer with no external VTK/OpenGL dependencies), pure-Python + RDKit receptor and ligand preparation (`rdkit`, `gemmi`), stereoisomer enumeration, run/job I/O, and CPU `onnxruntime` inference.
 
 ### 1. Create a Python 3.11 Environment & Install Dependencies
 
@@ -93,9 +94,9 @@ pip install setuptools wheel numpy scipy matplotlib PySide6 requests psutil onnx
 pip install --no-build-isolation --no-deps -e .
 ```
 
-### 2. Optional 3D Viewer & External Docking Binaries on Windows
+### 2. Optional Docking Engines & AI Models on Windows
 
-- **Interactive 3D molecular viewer (`pyvista`):** If you want the embedded 3D pocket/pose viewer in the main GUI window, also install `pyvista` (`pip install pyvista`). Without `pyvista`, PK/PD simulation, fitting, Help/Web windows, receptor/ligand prep, and offline docking pipelines still work.
+- **Built-in 3D molecular viewer:** Works out of the box with `PySide6` and `numpy` (no `pyvista` or `vtk` installation needed).
 - **Docking engines:** Both receptor and ligand PDBQT preparation run natively in Python + RDKit with no external Open Babel or Meeko binaries required. For CPU docking, install the Python `vina` package (`pip install vina` or `conda-forge` `vina`). For NVIDIA GPU batch docking, install Uni-Dock (`unidock.exe`) and ensure it is on your `PATH`.
 - **AI Rescorer Models:** The bundled `cpu_v1` ONNX model runs out of the box via `onnxruntime` (`CPUExecutionProvider`). Any downloaded model packs are stored under `%LOCALAPPDATA%\ligentry\models`.
 
@@ -112,20 +113,21 @@ $env:MPLBACKEND = "Agg"
 
 ## Use
 
-### Docking (GUI)
+### Docking & PK/PD Workspace (GUI)
 
 Run `ligentry-gui` (or open **ligentry** from your Linux application menu).
 
-1. Enter a PDB ID with a bound ligand (for example `1HSG`).
+1. On the **Molecular Docking** tab, enter a PDB ID with a bound ligand (for example `1HSG`).
 2. Enter a ChEMBL target ID (for example `CHEMBL243`), click **Load .smi / .csv...** to select a ligand library file, or paste SMILES, one per line as `SMILES [name]`.
 3. Choose the docking engine (**Auto**, **Uni-Dock GPU**, or **AutoDock Vina CPU**) and whether to re-rank poses with the AI neural rescorer.
-4. Press **Run docking** (Ctrl+R). Select a row to inspect its 3D pose, AI score, predicted pKd, and Vina energy.
+4. Press **Run docking** (`Ctrl+R`). Select a row to inspect its 3D pose (left-drag to orbit, right-drag to pan, scroll to zoom), AI score, predicted pKd, and Vina energy.
+5. Switch to the **PK/PD Simulator** tab (or press `Ctrl+Shift+P`) to simulate dosing regimens and fit PK/PD curves within the same window.
 
 Use **File > Open run...** to reload an earlier run folder without docking again. Press **F1** at any time for the manual.
 
-### PK/PD simulator
+### Standalone PK/PD simulator
 
-Open it from **Tools > PK/PD simulator** (or the toolbar button) in the docking window, or run it on its own (Linux or Windows):
+You can also launch the PK/PD simulator in its own window (Linux or Windows):
 
 ```bash
 python -m ligentry.gui.pkpd_window
@@ -149,6 +151,8 @@ Works on both Linux and Windows with your environment active:
 ```bash
 ligentry plugins
 ligentry dock --pdb 1HSG --chembl CHEMBL243 --n 20 --out runs/hiv_protease
+ligentry dock --pdb 1HSG --chembl CHEMBL243 --n 20 --engine cpu --out runs/hiv_cpu
+ligentry dock --pdb 1HSG --chembl CHEMBL243 --n 20 --engine gpu --out runs/hiv_gpu
 ligentry redock --pdb 1HSG --seed 42 --out runs/redock_1hsg
 ligentry benchmark --seeds 42 7 123 2024 99 --out runs/benchmark
 ```
@@ -222,8 +226,8 @@ ligentry/
   plugins/     receptor prep (pure Python + RDKit), ligand prep (pure Python + RDKit),
                docking (AutoDock Vina & Uni-Dock GPU), AI neural pose rescorer
   workflows/   docking, redocking, benchmark
-  gui/         docking window, 3D viewer, background docking job, AI models dialog,
-               PK/PD window, launcher, Help window, welcome guide dialog
+  gui/         dark theme, tabbed docking & PK/PD workspace, QPainter 3D viewer,
+               background docking job, AI models dialog, Help window, welcome guide
   pkpd/        PK/PD models, sequential & joint fitting, data loaders, residuals (no Qt dependency)
   help/        manual pages, search, page rendering, web sources, guide logic (no Qt dependency)
   cli.py       command-line interface
@@ -255,7 +259,7 @@ Get-ChildItem scripts\test_*.py | ForEach-Object {
 Each script ends with `ALL PASSED`, `Summary: 0 failed`, or a count such as `1343 passed, 0 failed`.
 
 - **PK/PD scripts:** `test_pkpd`, `test_twocomp`, `test_effect`, `test_effect_compartment`, `test_observations`, `test_residuals`, `test_effect_residuals`, `test_pkpd_workflow`, `test_joint_fit`, `test_infusion_tlag`, `test_pkpd_window`, and `test_pkpd_window_delayed`. They need only NumPy and SciPy, apart from the two window tests, which also need `PySide6` and `matplotlib`.
-- **Help & GUI scripts:** `test_help` (manual, search, web helpers, and guide logic; no Qt) and `test_help_gui` (Help window, guide dialog, and Help menus, offscreen; skips `pyvista` main-window checks if `pyvista` is not installed). To test the embedded web view as well, set `LIGENTRY_TEST_WEB=1`.
+- **Help & GUI scripts:** `test_help` (manual, search, web helpers, and guide logic; no Qt) and `test_help_gui` (Help window, guide dialog, main-window tabs, and Help menus, offscreen). To test the embedded web view as well, set `LIGENTRY_TEST_WEB=1`.
 - **Docking, stereo & model manager scripts:** `test_receptor_prep` (verifies pure-Python + RDKit receptor PDBQT preparation with zero external Open Babel binary), `test_runio`, `test_job`, `test_stereo` (verifies pure-Python + RDKit ligand PDBQT preparation, stereoisomer enumeration, and docking workflows with mocked Vina/Uni-Dock), and `test_model_manager` (verifies `LOCALAPPDATA` / `XDG_DATA_HOME` model paths, SHA-256 checksums, and archive extraction).
 
 ## Roadmap
@@ -271,4 +275,4 @@ ligentry has no usage tracking. It contacts the network only when you run dockin
 
 ## License and credits
 
-Ligentry is released under the Apache-2.0 license (see `LICENSE`). It builds on AutoDock Vina, Uni-Dock, RDKit, PySide6, PyVista, VTK, NumPy, SciPy, PyTorch, ONNX Runtime, Matplotlib, and the RCSB PDB and ChEMBL databases. Each has its own license, so check them before redistributing a bundled copy.
+Ligentry is released under the Apache-2.0 license (see `LICENSE`). It builds on AutoDock Vina, Uni-Dock, RDKit, PySide6, NumPy, SciPy, PyTorch, ONNX Runtime, Matplotlib, and the RCSB PDB and ChEMBL databases. Each has its own license, so check them before redistributing a bundled copy.
