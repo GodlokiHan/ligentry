@@ -94,7 +94,7 @@ class MainWindow(QMainWindow):
         lib_row.addWidget(self.load_lib_btn)
         lib_row.addWidget(self.clear_lib_btn)
 
-        target_box = QGroupBox("Target & Ligands")
+        target_box = QGroupBox("Target && Ligands")
         target_form = QFormLayout(target_box)
         target_form.addRow("PDB ID (bound ligand)", self.pdb_edit)
         target_form.addRow("ChEMBL target", self.chembl_edit)
@@ -136,7 +136,7 @@ class MainWindow(QMainWindow):
 
         self.out_edit = QLineEdit("runs/gui")
 
-        settings_box = QGroupBox("Docking & AI Settings")
+        settings_box = QGroupBox("Docking && AI Settings")
         settings_form = QFormLayout(settings_box)
         settings_form.addRow("Docking engine", self.engine_combo)
         settings_form.addRow("Exhaustiveness", self.exh_spin)
@@ -217,7 +217,6 @@ class MainWindow(QMainWindow):
 
         # Right side: 3D viewer on top, results table + log below
         self.viewer = MolViewer(self)
-        viewer_widget = self.viewer if isinstance(self.viewer, QWidget) else self.viewer.interactor
 
         bottom_panel = QWidget()
         bottom_lay = QVBoxLayout(bottom_panel)
@@ -226,7 +225,7 @@ class MainWindow(QMainWindow):
         bottom_lay.addWidget(self.log)
 
         right_splitter = QSplitter(Qt.Orientation.Vertical)
-        right_splitter.addWidget(viewer_widget)
+        right_splitter.addWidget(self.viewer)
         right_splitter.addWidget(bottom_panel)
         right_splitter.setStretchFactor(0, 3)
         right_splitter.setStretchFactor(1, 2)
@@ -741,8 +740,7 @@ class MainWindow(QMainWindow):
             return
         self.timer.stop()
         help_menu.close_help()
-        if hasattr(self.viewer, "shutdown"):
-            self.viewer.shutdown()
+        self.viewer.shutdown()
         event.accept()
 
     # ---- run control ------------------------------------------------------
@@ -970,8 +968,7 @@ def main() -> int:
     apply_theme(app)
     help_menu.connect_shutdown(app)
     window = MainWindow()
-    if hasattr(window.viewer, "shutdown"):
-        app.aboutToQuit.connect(window.viewer.shutdown)
+    app.aboutToQuit.connect(window.viewer.shutdown)
     window.show()
     help_menu.schedule_guide(window)  # first launch only
     return app.exec()

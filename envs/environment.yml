@@ -9,7 +9,4 @@ dependencies:
   - pip
   - pip:
       - PySide6==6.12.0
-      - vtk==9.7.1
-      - pyvista==0.49.2
-      - pyvistaqt==0.13.1
       - psutil

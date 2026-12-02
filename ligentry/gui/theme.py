@@ -181,7 +181,9 @@ QPushButton:hover {{
 QPushButton:pressed {{
     background-color: #1a2333;
 }}
-QPushButton:disabled {{
+QPushButton:disabled,
+QPushButton[variant="primary"]:disabled,
+QPushButton[variant="danger"]:disabled {{
     background-color: #141a24;
     color: #475569;
     border-color: #1e293b;
