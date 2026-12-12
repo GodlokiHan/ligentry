@@ -16,7 +16,11 @@ from pathlib import Path
 import ligentry.plugins  # noqa: F401  (registers plugins)
 from ligentry.core.plugin import get_plugin
 from ligentry.data.pdb import download_pdb, extract_pocket
-from ligentry.plugins.ligand_prep import DEFAULT_MAX_ISOMERS, enumerate_isomers
+from ligentry.plugins.ligand_prep import (
+    DEFAULT_MAX_ISOMERS,
+    DEFAULT_PH,
+    enumerate_ligand_variants,
+)
 
 log = logging.getLogger("ligentry.docking")
 
@@ -27,7 +31,7 @@ CSV_FIELDS = [
 
 
 def _is_on_battery() -> bool:
-    """Return True if running on battery power (unplugged)."""
+    """Returns True if running on battery power (unplugged)."""
     try:
         import psutil
 
@@ -82,6 +86,8 @@ def run_docking(
     padding: float = 5.0,
     enumerate_stereo: bool = True,
     max_isomers: int = DEFAULT_MAX_ISOMERS,
+    ph: float | None = DEFAULT_PH,
+    enumerate_tautomers: bool = False,
     should_stop: Callable[[], bool] | None = None,
     rescore: bool = True,
     rescore_device: str = "auto",
@@ -108,6 +114,10 @@ def run_docking(
         engine, prefer_cpu_on_battery=(engine.lower().strip() == "auto")
     )
     log.info("Docking engine: %s", active_engine)
+    if ph is not None:
+        log.info("Protonation target pH: %.2f (tautomers=%s)", ph, enumerate_tautomers)
+    elif enumerate_tautomers:
+        log.info("Protonation target pH: neutral/input (tautomers=True)")
 
     rescorer = None
     if rescore:
@@ -124,7 +134,6 @@ def run_docking(
     stopped = False
 
     if active_engine == "unidock":
-        # High-throughput parallel CPU conformer prep + GPU batch docking
         prep_dir = (workdir / "_prep_pdbqt").resolve()
         batch_out_dir = (workdir / "_gpu_batch_out").resolve()
         prep_dir.mkdir(exist_ok=True)
@@ -139,17 +148,19 @@ def run_docking(
                 break
             chunk = ligands[chunk_start: chunk_start + batch_size]
 
-            # Build isomer tasks for this chunk
             chunk_meta: list[dict] = []
             tasks: list[tuple[int, int, str, str]] = []
             for local_idx, (name, smiles) in enumerate(chunk):
                 global_idx = chunk_start + local_idx + 1
                 safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
                 try:
-                    if enumerate_stereo:
-                        isomers, _info = enumerate_isomers(smiles, max_isomers=max_isomers)
-                    else:
-                        isomers = [smiles]
+                    isomers, _info = enumerate_ligand_variants(
+                        smiles,
+                        ph=ph,
+                        use_tautomers=enumerate_tautomers,
+                        enumerate_stereo=enumerate_stereo,
+                        max_isomers=max_isomers,
+                    )
                     prep_error: str | None = None
                 except Exception as exc:
                     isomers = []
@@ -168,7 +179,6 @@ def run_docking(
                     in_pdbqt = (prep_dir / f"b{chunk_start}_{local_idx}_{k}_{safe}.pdbqt").resolve()
                     tasks.append((local_idx, k, iso, str(in_pdbqt)))
 
-            # Parallel CPU 3D conformer generation
             with ProcessPoolExecutor(max_workers=n_workers) as pool:
                 futures = [pool.submit(_prep_one_task, t) for t in tasks]
                 for fut in as_completed(futures):
@@ -205,7 +215,6 @@ def run_docking(
                 )
                 batch_res = batch_out["results"]
 
-            # Rescore and collect best isomer per ligand
             for m in chunk_meta:
                 log.info("[%d/%d] %s", m["global_idx"], total_ligs, m["name"])
                 row = {
@@ -266,14 +275,12 @@ def run_docking(
                     if len(scored_isos) < len(m["isomers"]):
                         row["status"] = f"ok ({len(scored_isos)}/{len(m['isomers'])} isomers docked)"
 
-                # Clean up intermediate files for this ligand
                 for _k, _iso, in_path in m["prepared"]:
                     in_path.unlink(missing_ok=True)
                     (batch_out_dir / f"{in_path.stem}_out.pdbqt").unlink(missing_ok=True)
 
                 rows.append(row)
     else:
-        # Sequential CPU AutoDock Vina fallback
         ligand_prep = get_plugin("ligand_prep")
         for i, (name, smiles) in enumerate(ligands, start=1):
             if stop_requested():
@@ -289,15 +296,18 @@ def run_docking(
             temp_poses: list[Path] = []
             ligand_stopped = False
             try:
-                if enumerate_stereo:
-                    isomers, info = enumerate_isomers(smiles, max_isomers=max_isomers)
-                    if info["n_unspecified"]:
-                        log.info(
-                            "  %d unspecified stereo element(s) -> %d isomer(s) to dock",
-                            info["n_unspecified"], len(isomers),
-                        )
-                else:
-                    isomers = [smiles]
+                isomers, info = enumerate_ligand_variants(
+                    smiles,
+                    ph=ph,
+                    use_tautomers=enumerate_tautomers,
+                    enumerate_stereo=enumerate_stereo,
+                    max_isomers=max_isomers,
+                )
+                if info["n_unspecified"]:
+                    log.info(
+                        "  %d unspecified stereo element(s) -> %d variant(s) to dock",
+                        info["n_unspecified"], len(isomers),
+                    )
                 row["n_isomers"] = len(isomers)
 
                 results: list[tuple[float | None, float | None, float, str, Path]] = []
@@ -307,7 +317,7 @@ def run_docking(
                         ligand_stopped = True
                         break
                     if len(isomers) > 1:
-                        log.info("  isomer %d/%d", k, len(isomers))
+                        log.info("  variant %d/%d", k, len(isomers))
                         pose_path = poses_dir / f"{safe}__iso{k}.pdbqt"
                         temp_poses.append(pose_path)
                     else:
@@ -351,10 +361,10 @@ def run_docking(
                         results.append((ai_score, pred_pkd, vina_score, iso, pose_path))
                     except Exception as exc:
                         last_error = exc
-                        log.warning("  isomer %d failed: %s", k, exc)
+                        log.warning("  variant %d failed: %s", k, exc)
 
                 if not results:
-                    raise last_error if last_error else RuntimeError("no isomers to dock")
+                    raise last_error if last_error else RuntimeError("no variants to dock")
 
                 best_ai, best_pkd, best_vina, best_smiles, best_path = min(
                     results,
@@ -367,9 +377,9 @@ def run_docking(
                 row["vina_score_kcal_mol"] = round(best_vina, 3)
                 row["best_isomer_smiles"] = best_smiles
                 if ligand_stopped:
-                    row["status"] = f"ok (stopped: {len(results)}/{len(isomers)} isomers docked)"
+                    row["status"] = f"ok (stopped: {len(results)}/{len(isomers)} variants docked)"
                 elif len(results) < len(isomers):
-                    row["status"] = f"ok ({len(results)}/{len(isomers)} isomers docked)"
+                    row["status"] = f"ok ({len(results)}/{len(isomers)} variants docked)"
             except Exception as exc:
                 row["status"] = f"failed: {exc}"
                 log.warning("  %s", row["status"])

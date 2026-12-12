@@ -9,6 +9,7 @@ from pathlib import Path
 import ligentry.plugins  # noqa: F401
 from ligentry.core.plugin import list_plugins
 from ligentry.data.chembl import fetch_actives
+from ligentry.plugins.ligand_prep import DEFAULT_PH
 from ligentry.workflows.benchmark import run_benchmark
 from ligentry.workflows.docking import run_docking
 from ligentry.workflows.redock import run_redock
@@ -37,6 +38,22 @@ def main(argv: list[str] | None = None) -> int:
     dock.add_argument("--n", type=int, default=20, help="Max ligands from ChEMBL")
     dock.add_argument("--ligand-resname", help="Native ligand residue name (default: largest)")
     dock.add_argument("--exhaustiveness", type=int, default=8)
+    dock.add_argument(
+        "--ph",
+        type=float,
+        default=DEFAULT_PH,
+        help=f"Target pH for ligand protonation (default: {DEFAULT_PH})",
+    )
+    dock.add_argument(
+        "--no-protonate",
+        action="store_true",
+        help="Skip pH-dependent protonation and keep input charge states",
+    )
+    dock.add_argument(
+        "--tautomers",
+        action="store_true",
+        help="Enumerate tautomers per ligand before 3D embedding",
+    )
     dock.add_argument(
         "--engine",
         choices=["auto", "cpu", "gpu", "vina", "unidock"],
@@ -146,10 +163,13 @@ def main(argv: list[str] | None = None) -> int:
         print("No ligands to dock.", file=sys.stderr)
         return 1
 
+    target_ph = None if args.no_protonate else args.ph
     rows = run_docking(
         args.pdb, ligands, args.out,
         ligand_resname=args.ligand_resname,
         exhaustiveness=args.exhaustiveness,
+        ph=target_ph,
+        enumerate_tautomers=args.tautomers,
         engine=args.engine,
     )
 

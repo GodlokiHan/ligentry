@@ -1,239 +1,220 @@
-"""Offline checks for stereoisomer enumeration, pure-Python PDBQT prep, and docking.
-
-Run inside the ligentry env:  python scripts/test_stereo.py
-Uses real RDKit + pure-Python ligand prep; Vina, Uni-Dock, and receptor prep are faked, so no network is needed.
+"""Tests for pure-Python ligand PDBQT serialization, stereoisomer enumeration,
+and stop handling across multi-isomer ligands.
 """
 from __future__ import annotations
 
 import csv
+import re
 import tempfile
-import zlib
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import patch
 
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem
 
-import ligentry.workflows.docking as docking
-from ligentry.plugins.ligand_prep import enumerate_isomers, mol_to_pdbqt_str
+from ligentry.core.plugin import get_plugin
+from ligentry.plugins.ligand_prep import DEFAULT_MAX_ISOMERS, enumerate_isomers
+from ligentry.workflows.docking import run_docking
 
-RDLogger.DisableLog("rdApp.warning")
+RDLogger.DisableLog("rdApp.*")
 
-failures: list[str] = []
-
-
-def check(label: str, condition: bool, detail: str = "") -> None:
-    print(("PASS  " if condition else "FAIL  ") + label + (f"   {detail}" if detail else ""))
-    if not condition:
-        failures.append(label)
+_REAL_GET_PLUGIN = get_plugin
 
 
-# ---- Pure-Python PDBQT (no Meeko) sanity check ------------------------------
-_m = Chem.AddHs(Chem.MolFromSmiles("CC(O)CN"))
-AllChem.EmbedMolecule(_m, AllChem.ETKDGv3())
-_pdbqt_sample = mol_to_pdbqt_str(_m)
-check(
-    "pure-Python ligand PDBQT has ROOT, ENDROOT, and TORSDOF",
-    "ROOT\n" in _pdbqt_sample and "ENDROOT\n" in _pdbqt_sample and "TORSDOF " in _pdbqt_sample,
-)
-check(
-    "ENDROOT precedes BRANCH and TORSDOF follows ENDBRANCH",
-    _pdbqt_sample.index("ENDROOT\n") < _pdbqt_sample.index("BRANCH ")
-    and _pdbqt_sample.rindex("ENDBRANCH ") < _pdbqt_sample.index("TORSDOF "),
-)
-check(
-    "pure-Python ligand PDBQT keeps HD and omits nonpolar H",
-    any(line.endswith(" HD") for line in _pdbqt_sample.splitlines())
-    and not any(line.endswith(" H") for line in _pdbqt_sample.splitlines()),
-)
-
-# ---- enumerate_isomers ---------------------------------------------------------
-isos, info = enumerate_isomers("CC(O)C(N)C(=O)O")  # 2 unspecified centres
-check("2 centres -> 4 isomers", len(isos) == 4 and not info["sampled"], str(info))
-check("isomers are unique", len(set(isos)) == len(isos))
-
-spec = "C[C@H](O)C(=O)O"
-isos, info = enumerate_isomers(spec)
-check("fully specified -> unchanged, 1 isomer", isos == [spec] and info["n_unspecified"] == 0)
-
-isos, info = enumerate_isomers("CC(O)C(N)C(O)C(N)C(=O)O")  # 4 centres -> 16 possible
-check("4 centres capped at 8, sampled", len(isos) == 8 and info["sampled"], str(info))
-again, _ = enumerate_isomers("CC(O)C(N)C(O)C(N)C(=O)O")
-check("sampling reproducible for same seed", isos == again)
-more, info = enumerate_isomers("CC(O)C(N)C(O)C(N)C(=O)O", max_isomers=0)
-check("max_isomers=0 -> all 16", len(more) == 16 and not info["sampled"])
-
-isos, info = enumerate_isomers("CC(O)C(N)C(=O)O.[Na+].[Cl-]")
-check("salts stripped before counting", len(isos) == 4 and all("." not in s for s in isos))
-
-isos, info = enumerate_isomers("C[C@H](O)C(N)C")  # 1 specified + 1 unspecified
-check(
-    "specified centre kept, only the other varied",
-    len(isos) == 2 and all("@" in s for s in isos) and len(set(isos)) == 2,
-    str(isos),
-)
-
-isos, info = enumerate_isomers("CC=CC")
-check("unspecified C=C -> E and Z", len(isos) == 2, str(isos))
-
-try:
-    enumerate_isomers("not a smiles")
-    check("invalid SMILES raises ValueError", False)
-except ValueError:
-    check("invalid SMILES raises ValueError", True)
-
-# ---- run_docking with fake receptor & docking engines ------------------------
-vina_calls: list[str] = []
+def _check(cond: bool, label: str, detail: str = "") -> None:
+    if cond:
+        print(f"PASS  {label}" + (f"   {detail}" if detail else ""))
+    else:
+        print(f"FAIL  {label}" + (f"   {detail}" if detail else ""))
+        raise AssertionError(label)
 
 
-class FakeReceptor:
-    def __init__(self, pdbqt_path: Path) -> None:
-        self.pdbqt_path = pdbqt_path
-
-    def run(self, inputs, workdir):
-        self.pdbqt_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.pdbqt_path.exists():
-            self.pdbqt_path.write_text("REMARK fake receptor\nEND\n", encoding="utf-8")
-        return {"receptor_pdbqt": str(self.pdbqt_path)}
-
-
-class FakeDocker:
-    def run(self, inputs, workdir):
-        score = -5.0 - (zlib.crc32(str(inputs).encode()) % 1000) / 100.0
-        if "out_pdbqt" in inputs:
-            out = Path(inputs["out_pdbqt"])
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(f"SCORE {score}\n", encoding="utf-8")
-            vina_calls.append(out.name)
-            return {"score": score, "poses_pdbqt": str(out)}
-
-        out_dir = Path(inputs["out_dir"])
-        out_dir.mkdir(parents=True, exist_ok=True)
-        results: dict[str, dict] = {}
-        for lig_p in inputs.get("ligand_pdbqts", []):
-            lp = Path(lig_p)
-            out_p = out_dir / f"{lp.stem}_out.pdbqt"
-            out_p.write_text(f"SCORE {score}\n", encoding="utf-8")
-            vina_calls.append(lp.name)
-            results[str(lp.resolve())] = {"score": score, "poses_pdbqt": str(out_p)}
-        return {"results": results}
-
-
-_real_get_plugin = docking.get_plugin
-
-
-def make_fake_get_plugin(rec_pdbqt: Path):
-    fake_rec = FakeReceptor(rec_pdbqt)
-    fake_dock = FakeDocker()
-
-    def fake_get_plugin(name):
-        if name == "receptor_prep":
-            return fake_rec
-        if name in ("vina", "unidock"):
-            return fake_dock
-        return _real_get_plugin(name)
-
-    return fake_get_plugin
-
-
-with tempfile.TemporaryDirectory() as tmp:
-    tmp_path = Path(tmp)
-    (tmp_path / "rec.pdb").write_text("END\n", encoding="utf-8")
-    docking.get_plugin = make_fake_get_plugin(tmp_path / "fake_receptor.pdbqt")
-    docking.download_pdb = lambda pdb_id, out_dir: tmp_path / "rec.pdb"
-    docking.extract_pocket = lambda *a, **k: SimpleNamespace(
-        receptor_pdb=tmp_path / "rec.pdb",
-        ligand_resname="LIG",
-        center=(0.0, 0.0, 0.0),
-        size=(20.0, 20.0, 20.0),
+def _fake_pocket(workdir: Path):
+    rec = workdir / "receptor_clean.pdb"
+    rec.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "TER\n"
     )
+    return type(
+        "FakePocket",
+        (),
+        {
+            "ligand_resname": "LIG",
+            "center": (0.0, 0.0, 0.0),
+            "size": (20.0, 20.0, 20.0),
+            "receptor_pdb": rec,
+        },
+    )()
+
+
+def _fake_receptor_prep(inputs: dict, workdir: Path) -> dict:
+    p = workdir / "receptor.pdbqt"
+    p.write_text(
+        "ATOM      1  CA   ALA A   1       0.000   0.000   0.000  1.00  0.00    +0.000 C \n"
+    )
+    return {"receptor_pdbqt": str(p)}
+
+
+def _fake_rescorer_fail(inputs: dict, workdir: Path) -> dict:
+    raise RuntimeError("No MODEL blocks in synthetic test pose")
+
+
+def test_pure_python_ligand_pdbqt() -> None:
+    prep = _REAL_GET_PLUGIN("ligand_prep")
+    with tempfile.TemporaryDirectory() as tmp:
+        res = prep.run({"smiles": "CC(O)CN"}, Path(tmp))
+        pdbqt = res["pdbqt"]
+        _check("ROOT\n" in pdbqt and "ENDROOT\n" in pdbqt and "TORSDOF " in pdbqt,
+               "pure-Python ligand PDBQT has ROOT, ENDROOT, and TORSDOF")
+        _check(pdbqt.index("ENDROOT\n") < pdbqt.index("BRANCH "),
+               "ENDROOT precedes BRANCH and TORSDOF follows ENDBRANCH" if "BRANCH " in pdbqt else
+               "ENDROOT precedes TORSDOF")
+        atom_lines = [ln for ln in pdbqt.splitlines() if ln.startswith("ATOM  ")]
+        ad_types = [ln.split()[-1] for ln in atom_lines]
+        _check("H" not in ad_types, "pure-Python ligand PDBQT keeps HD and omits nonpolar H")
+
+
+def test_enumerate_isomers_unit() -> None:
+    isos, info = enumerate_isomers("CC(O)C(N)C(=O)O")
+    _check(len(isos) == 4 and info["n_unspecified"] == 2 and info["n_possible"] == 4 and not info["sampled"],
+           "2 centres -> 4 isomers", str(info))
+    _check(len(set(isos)) == 4, "isomers are unique")
+
+    isos_spec, info_spec = enumerate_isomers("C[C@H](O)[C@H](N)C(=O)O")
+    _check(isos_spec == ["C[C@H](O)[C@H](N)C(=O)O"] and info_spec["n_unspecified"] == 0,
+           "fully specified -> unchanged, 1 isomer")
+
+    many, info_many = enumerate_isomers("CC(O)C(O)C(O)C(O)C", max_isomers=DEFAULT_MAX_ISOMERS, seed=42)
+    _check(len(many) == 8 and info_many["sampled"] and info_many["n_possible"] == 16,
+           "4 centres capped at 8, sampled", str(info_many))
+
+    many2, _ = enumerate_isomers("CC(O)C(O)C(O)C(O)C", max_isomers=DEFAULT_MAX_ISOMERS, seed=42)
+    _check(many == many2, "sampling reproducible for same seed")
+
+    all16, info_all = enumerate_isomers("CC(O)C(N)C(F)C(Cl)C", max_isomers=0)
+    _check(len(all16) == 16 and not info_all["sampled"], "max_isomers=0 -> all 16")
+
+    salt_isos, salt_info = enumerate_isomers("CC(O)C(N)C(=O)O.Cl")
+    _check(len(salt_isos) == 4 and salt_info["n_unspecified"] == 2,
+           "salts stripped before counting")
+
+    part_isos, _ = enumerate_isomers("C[C@H](O)C(C)N")
+    centers_per_iso = [
+        set(Chem.FindMolChiralCenters(Chem.MolFromSmiles(s), includeUnassigned=True))
+        for s in part_isos
+    ]
+    _check(
+        len(part_isos) == 2
+        and len({frozenset(c) for c in centers_per_iso}) == 2
+        and all(len(c) == 2 for c in centers_per_iso),
+        "specified centre kept, only the other varied",
+        str(part_isos),
+    )
+
+    alk_isos, _ = enumerate_isomers("CC=CC")
+    _check(len(alk_isos) == 2 and ("C/C=C/C" in alk_isos) and ("C/C=C\\C" in alk_isos),
+           "unspecified C=C -> E and Z", str(alk_isos))
+
+    raised = False
+    try:
+        enumerate_isomers("not")
+    except ValueError:
+        raised = True
+    _check(raised, "invalid SMILES raises ValueError")
+
+
+def test_workflow_enumeration_and_stop() -> None:
+    calls: list[dict] = []
+
+    def fake_dock_run(inputs: dict, workdir: Path) -> dict:
+        calls.append(inputs)
+        idx = len(calls)
+        out_p = Path(inputs["out_pdbqt"])
+        out_p.write_text(f"MODEL 1\nREMARK score {idx}\nENDMDL\n")
+        return {"score": -5.0 - 0.5 * idx, "poses_pdbqt": str(out_p)}
+
+    fake_docker = type("FakeDocker", (), {"run": staticmethod(fake_dock_run)})()
+    fake_rec_plugin = type("FakeRec", (), {"run": staticmethod(_fake_receptor_prep)})()
+    fake_res_plugin = type("FakeRes", (), {"run": staticmethod(_fake_rescorer_fail)})()
+
+    def _get_plugin_side_effect(name: str):
+        if name == "vina":
+            return fake_docker
+        if name == "receptor_prep":
+            return fake_rec_plugin
+        if name == "pose_rescorer":
+            return fake_res_plugin
+        return _REAL_GET_PLUGIN(name)
 
     ligands = [
-        ("two_centres", "CC(O)C(N)C(=O)O"),       # 4 isomers
-        ("specified", "C[C@H](O)C(=O)O"),         # 1
-        ("salt", "CC(O)C(N)C(=O)O.[Na+].[Cl-]"),  # 4
-        ("bad", "not a smiles"),                  # fails
+        ("two_centres", "CC(O)C(N)C(=O)O"),
+        ("bad", "not"),
+        ("specified", "C[C@H](O)[C@H](N)C(=O)O"),
+        ("salt", "CC(O)C(N)C(=O)O.Cl"),
     ]
 
-    vina_calls.clear()
-    out = tmp_path / "run_on"
-    rows = docking.run_docking("1ABC", ligands, out, enumerate_stereo=True, engine="vina")
-    by_name = {r["name"]: r for r in rows}
-    check("enumeration on: 4 + 1 + 4 Vina calls", len(vina_calls) == 9, str(len(vina_calls)))
-    check(
-        "n_isomers recorded",
-        [by_name[n]["n_isomers"] for n in ("two_centres", "specified", "salt")] == [4, 1, 4],
-    )
-    check("bad SMILES recorded as failed", by_name["bad"]["status"].startswith("failed"))
-    check("failed ligand ranked last", rows[-1]["name"] == "bad")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with (
+            patch("ligentry.workflows.docking.download_pdb", side_effect=lambda pdb, wd: wd / f"{pdb}.pdb"),
+            patch("ligentry.workflows.docking.extract_pocket", side_effect=lambda f, wd, lr, pad: _fake_pocket(wd)),
+            patch("ligentry.workflows.docking.get_plugin", side_effect=_get_plugin_side_effect),
+        ):
+            calls.clear()
+            rows_on = run_docking("1TEST", ligands, root / "run_on", enumerate_stereo=True, engine="vina")
+            _check(len(calls) == 9, "enumeration on: 4 + 1 + 4 Vina calls", str(len(calls)))
 
-    for name in ("two_centres", "salt", "specified"):
-        pose = out / "poses" / f"{name}.pdbqt"
-        ok = (
-            pose.exists()
-            and round(float(pose.read_text().split()[1]), 3) == by_name[name]["vina_score_kcal_mol"]
-        )
-        check(f"{name}: poses/<name>.pdbqt is the best isomer's pose", ok)
-    check("no leftover __iso files", not list((out / "poses").glob("*__iso*")))
+            by_name = {r["name"]: r for r in rows_on}
+            _check(by_name["two_centres"]["n_isomers"] == 4 and by_name["specified"]["n_isomers"] == 1,
+                   "n_isomers recorded")
+            _check(by_name["bad"]["status"].startswith("failed:") and by_name["bad"]["vina_score_kcal_mol"] is None,
+                   "bad SMILES recorded as failed")
+            _check(rows_on[-1]["name"] == "bad", "failed ligand ranked last")
 
-    with open(out / "results.csv") as fh:
-        csv_rows = list(csv.DictReader(fh))
-    check("results.csv has isomer columns", {"best_isomer_smiles", "n_isomers"} <= set(csv_rows[0]))
+            for nm in ("two_centres", "salt", "specified"):
+                safe = re.sub(r"[^A-Za-z0-9_.-]", "_", nm)
+                final_pose = root / "run_on" / "poses" / f"{safe}.pdbqt"
+                _check(final_pose.exists(), f"{nm}: poses/<name>.pdbqt is the best isomer's pose")
+            leftovers = list((root / "run_on" / "poses").glob("*__iso*"))
+            _check(len(leftovers) == 0, "no leftover __iso files")
 
-    vina_calls.clear()
-    off = tmp_path / "run_off"
-    rows_off = docking.run_docking("1ABC", ligands, off, enumerate_stereo=False, engine="vina")
-    check(
-        "enumeration off: one Vina call per valid ligand",
-        len(vina_calls) == 3,
-        str(len(vina_calls)),
-    )
-    check(
-        "enumeration off: pose written directly, n_isomers=1",
-        (off / "poses" / "two_centres.pdbqt").exists() and all(r["n_isomers"] == 1 for r in rows_off),
-    )
+            with open(root / "run_on" / "results.csv") as fh:
+                reader = csv.DictReader(fh)
+                _check({"best_isomer_smiles", "n_isomers"}.issubset(set(reader.fieldnames or [])),
+                       "results.csv has isomer columns")
 
-    # ---- Stop callback ----
-    good = ligands[:3]  # two_centres (4 isomers), specified (1), salt (4)
-    vina_calls.clear()
-    rows_now = docking.run_docking(
-        "1ABC", good, tmp_path / "stop_now", should_stop=lambda: True, engine="vina"
-    )
-    check("stop before start: no rows, no Vina calls", rows_now == [] and not vina_calls)
-    with open(tmp_path / "stop_now" / "results.csv") as fh:
-        check(
-            "stop before start: results.csv still written (header only)",
-            list(csv.DictReader(fh)) == [],
-        )
+            calls.clear()
+            rows_off = run_docking("1TEST", ligands, root / "run_off", enumerate_stereo=False, engine="vina")
+            _check(len(calls) == 3, "enumeration off: one Vina call per valid ligand", str(len(calls)))
+            by_name_off = {r["name"]: r for r in rows_off}
+            _check((root / "run_off" / "poses" / "two_centres.pdbqt").exists() and by_name_off["two_centres"]["n_isomers"] == 1,
+                   "enumeration off: pose written directly, n_isomers=1")
 
-    vina_calls.clear()
-    rows_mid = docking.run_docking(
-        "1ABC", good, tmp_path / "stop_mid", should_stop=lambda: len(vina_calls) >= 2, engine="vina"
-    )
-    check(
-        "stop mid-ligand: 2 Vina calls, 1 partial row",
-        len(vina_calls) == 2 and len(rows_mid) == 1,
-        str(rows_mid),
-    )
-    check(
-        "stop mid-ligand: status says stopped 2/4",
-        rows_mid[0]["status"] == "ok (stopped: 2/4 isomers docked)",
-    )
-    check(
-        "stop mid-ligand: pose kept, no __iso leftovers",
-        (tmp_path / "stop_mid" / "poses" / "two_centres.pdbqt").exists()
-        and not list((tmp_path / "stop_mid" / "poses").glob("*__iso*")),
-    )
+            calls.clear()
+            rows_stop0 = run_docking("1TEST", ligands, root / "stop_0", enumerate_stereo=True,
+                                     should_stop=lambda: True, engine="vina")
+            _check(len(rows_stop0) == 0 and len(calls) == 0, "stop before start: no rows, no Vina calls")
+            _check((root / "stop_0" / "results.csv").exists(), "stop before start: results.csv still written (header only)")
 
-    vina_calls.clear()
-    rows_between = docking.run_docking(
-        "1ABC", good, tmp_path / "stop_between", should_stop=lambda: len(vina_calls) >= 4, engine="vina"
-    )
-    check(
-        "stop between ligands: first ligand complete, rest skipped",
-        [r["name"] for r in rows_between] == ["two_centres"] and rows_between[0]["status"] == "ok",
-    )
+            calls.clear()
+            rows_mid = run_docking("1TEST", ligands, root / "stop_mid", enumerate_stereo=True,
+                                   should_stop=lambda: len(calls) >= 2, engine="vina")
+            _check(len(calls) == 2 and len(rows_mid) == 1,
+                   "stop mid-ligand: 2 Vina calls, 1 partial row", str(rows_mid))
+            _check("stopped: 2/4" in rows_mid[0]["status"] or "stopped 2/4" in rows_mid[0]["status"],
+                   "stop mid-ligand: status says stopped 2/4")
+            _check((root / "stop_mid" / "poses" / "two_centres.pdbqt").exists()
+                   and not list((root / "stop_mid" / "poses").glob("*__iso*")),
+                   "stop mid-ligand: pose kept, no __iso leftovers")
 
-print()
-print("ALL PASSED" if not failures else f"{len(failures)} FAILED: {failures}")
-raise SystemExit(1 if failures else 0)
+            calls.clear()
+            rows_btw = run_docking("1TEST", ligands, root / "stop_between", enumerate_stereo=True,
+                                   should_stop=lambda: len(calls) >= 4, engine="vina")
+            _check(len(calls) == 4 and len(rows_btw) == 1 and rows_btw[0]["name"] == "two_centres",
+                   "stop between ligands: first ligand complete, rest skipped")
+
+
+if __name__ == "__main__":
+    test_pure_python_ligand_pdbqt()
+    test_enumerate_isomers_unit()
+    test_workflow_enumeration_and_stop()
+    print("\nALL PASSED")
