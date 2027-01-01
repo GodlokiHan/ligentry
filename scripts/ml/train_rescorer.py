@@ -1,4 +1,4 @@
-"""Train Ligentry CPU/GPU pose-rescoring models on RTX 2050 and export to ONNX.
+"""Train or fine-tune Ligentry CPU/GPU pose-rescoring models on RTX 2050 and export to ONNX.
 
 Streams `.npz` shards one file at a time so peak system RAM stays under ~400 MB.
 Supports both from-scratch training and warm-started domain fine-tuning.
@@ -124,7 +124,9 @@ def _load_init_checkpoint(model: torch.nn.Module, ckpt_path: Path) -> None:
 
 
 @torch.no_grad()
-def evaluate(model: torch.nn.Module, shard_dir: Path, split: str, device: torch.device) -> dict[str, float]:
+def evaluate(
+    model: torch.nn.Module, shard_dir: Path, split: str, device: torch.device
+) -> dict[str, float]:
     model.eval()
     total_loss = 0.0
     ai_top1_hits = 0
@@ -163,7 +165,9 @@ def evaluate(model: torch.nn.Module, shard_dir: Path, split: str, device: torch.
     }
 
 
-def export_and_verify_onnx(model: torch.nn.Module, sample: dict[str, np.ndarray], onnx_path: Path) -> str:
+def export_and_verify_onnx(
+    model: torch.nn.Module, sample: dict[str, np.ndarray], onnx_path: Path
+) -> str:
     """Export trained model to ONNX and verify numerical parity against PyTorch."""
     model.eval().cpu()
     input_names = ["node_x", "node_mask", "edge_index", "edge_attr", "edge_mask", "vina_score"]
@@ -206,12 +210,19 @@ def main() -> None:
     parser.add_argument("--data", type=Path, default=Path("data/ml_shards_cd2020"))
     parser.add_argument("--out", type=Path, default=Path("ligentry/models/cpu_v1"))
     parser.add_argument("--version", default="1.0.0")
-    parser.add_argument("--init-checkpoint", type=Path, default=None, help="Optional .pt state_dict for fine-tuning")
-    parser.add_argument("--freeze-epochs", type=int, default=0, help="Freeze MPNN backbone for N initial epochs")
-    parser.add_argument("--backbone-lr-scale", type=float, default=1.0, help="LR multiplier for backbone params")
+    parser.add_argument(
+        "--init-checkpoint", type=Path, default=None, help="Optional .pt state_dict for fine-tuning"
+    )
+    parser.add_argument(
+        "--freeze-epochs", type=int, default=0, help="Freeze MPNN backbone for N initial epochs"
+    )
+    parser.add_argument(
+        "--backbone-lr-scale", type=float, default=1.0, help="LR multiplier for backbone params"
+    )
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--grad-accum", type=int, default=16, help="Complexes per optimizer step")
+    parser.add_argument("--patience", type=int, default=0, help="Early-stop after N non-improving epochs (0=off)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -224,7 +235,13 @@ def main() -> None:
     n_val = count_split_complexes(args.data, "val")
     if n_train == 0:
         raise RuntimeError(f"No training shards found in {args.data}")
-    log.info("Training tier='%s' on device=%s (%d train, %d val complexes)", args.tier, device, n_train, n_val)
+    log.info(
+        "Training tier='%s' on device=%s (%d train, %d val complexes)",
+        args.tier,
+        device,
+        n_train,
+        n_val,
+    )
 
     model = build_model(args.tier).to(device)
     if args.init_checkpoint is not None:
@@ -234,8 +251,9 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
-    best_score = -1.0
+    best_score = -1e9
     best_state = None
+    epochs_without_improvement = 0
     eval_split = "val" if n_val > 0 else "train"
 
     for epoch in range(1, args.epochs + 1):
@@ -274,9 +292,12 @@ def main() -> None:
         scheduler.step()
         metrics = evaluate(model, args.data, eval_split, device)
         composite = metrics["ai_top1_rate"] - 0.01 * metrics["val_loss"]
-        if composite >= best_score:
+        if composite > best_score:
             best_score = composite
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
 
         if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
             log.info(
@@ -289,8 +310,15 @@ def main() -> None:
                 100.0 * metrics["vina_top1_rate"],
             )
 
+        if args.patience > 0 and epochs_without_improvement >= args.patience:
+            log.info("Early stopping at epoch %02d (no improvement for %d epochs)", epoch, args.patience)
+            break
+
     assert best_state is not None
-    torch.save(best_state, args.out / "checkpoint.pt")
+    args.out.mkdir(parents=True, exist_ok=True)
+    ckpt_path = args.out / "checkpoint.pt"
+    torch.save(best_state, ckpt_path)
+
     model.load_state_dict(best_state)
     sample = next(iter_shard_records(args.data, "train", shuffle=False))
     onnx_path = args.out / "model.onnx"
@@ -307,7 +335,7 @@ def main() -> None:
         "best_val_composite": round(best_score, 4),
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    log.info("Saved %s (%.2f MB, sha256=%s...)", onnx_path, manifest["size_bytes"] / 1e6, sha256[:12])
+    log.info("Saved %s, %s (%.2f MB, sha256=%s...)", ckpt_path, onnx_path, manifest["size_bytes"] / 1e6, sha256[:12])
 
 
 if __name__ == "__main__":
