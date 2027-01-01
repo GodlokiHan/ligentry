@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -14,17 +15,17 @@ from ligentry.plugins._rescore_features import featurize_from_files
 
 log = logging.getLogger("ligentry.rescorer")
 
-_SESSION_CACHE: dict[tuple[str, str], Any] = {}
+_SESSION_CACHE: dict[tuple[str, str, str], Any] = {}
 
 
 def _model_sha256(path: Path | None) -> str:
     if path is None or not path.is_file():
         return ""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _get_session(model_path: Path, tier: str):
-    key = (str(model_path), tier)
+def _get_session(model_path: Path, tier: str, sha256: str):
+    key = (str(model_path.resolve()), tier, sha256)
     if key not in _SESSION_CACHE:
         import onnxruntime as ort
 
@@ -100,6 +101,46 @@ def _rewrite_ranked_pdbqt(
     return "\n".join(out_models) + "\n"
 
 
+def _resolve_model(inputs: dict[str, Any], prefer_gpu: bool) -> tuple[Path, str, str]:
+    override = inputs.get("model_path") or inputs.get("model_dir")
+    if override:
+        cand = Path(override)
+        model_path = cand / "model.onnx" if cand.is_dir() else cand
+        if not model_path.is_file():
+            raise RuntimeError(f"ONNX rescorer weights not found at {model_path}")
+        path_l = str(model_path).lower()
+        if "cpu" in path_l and "gpu" not in path_l:
+            tier = "cpu"
+        elif "gpu" in path_l:
+            tier = "gpu" if prefer_gpu else "cpu"
+        else:
+            tier = "gpu" if prefer_gpu else "cpu"
+        fallback_version = f"{tier}_override"
+        manifest_path = model_path.parent / "manifest.json"
+    else:
+        status = get_model_status(prefer_gpu=prefer_gpu)
+        if status.model_path is None or not status.model_path.is_file():
+            raise RuntimeError(
+                f"No ONNX rescorer weights found at {status.cpu_pack_dir / 'model.onnx'}"
+            )
+        model_path = status.model_path
+        tier = status.active_tier
+        fallback_version = f"{tier}_v1"
+        manifest_path = model_path.parent / "manifest.json"
+
+    version = fallback_version
+    if manifest_path.is_file():
+        try:
+            meta = json.loads(manifest_path.read_text())
+            raw_ver = str(meta.get("version", "")).strip()
+            if raw_ver:
+                version = raw_ver if raw_ver.startswith(f"{tier}_") else f"{tier}_{raw_ver}"
+        except Exception:
+            log.debug("Failed to parse manifest at %s", manifest_path, exc_info=True)
+
+    return model_path, tier, version
+
+
 @register
 class PoseRescorer(Plugin):
     name = "pose_rescorer"
@@ -109,13 +150,10 @@ class PoseRescorer(Plugin):
     def run(self, inputs: dict[str, Any], workdir: Path) -> dict[str, Any]:
         receptor_path = Path(inputs["receptor_pdbqt"])
         poses_path = Path(inputs["poses_pdbqt"])
-        prefer_gpu = str(inputs.get("device", "auto")).lower() != "cpu"
+        device_req = str(inputs.get("device", "auto")).lower()
+        prefer_gpu = device_req != "cpu"
 
-        status = get_model_status(prefer_gpu=prefer_gpu)
-        if status.model_path is None or not status.model_path.is_file():
-            raise RuntimeError(
-                f"No ONNX rescorer weights found at {status.cpu_pack_dir / 'model.onnx'}"
-            )
+        model_path, tier, model_version = _resolve_model(inputs, prefer_gpu=prefer_gpu)
 
         raw_text = poses_path.read_text()
         blocks, vina_scores = _split_pdbqt_models(raw_text)
@@ -123,7 +161,8 @@ class PoseRescorer(Plugin):
             raise ValueError(f"No MODEL blocks found in {poses_path}")
 
         feats = featurize_from_files(receptor_path, poses_path, vina_scores=vina_scores)
-        sess = _get_session(status.model_path, status.active_tier)
+        sha256_full = _model_sha256(model_path)
+        sess = _get_session(model_path, tier, sha256_full)
 
         feed = {
             "node_x": feats["node_x"],
@@ -155,7 +194,7 @@ class PoseRescorer(Plugin):
             "top_vina_score": round(float(vina_scores[best_idx]), 3) if vina_scores else None,
             "top_pred_pkd": round(float(pkds[best_idx]), 2),
             "poses_pdbqt": str(out_path),
-            "backend": status.active_tier,
-            "model_version": f"{status.active_tier}_v1",
-            "model_sha256": _model_sha256(status.model_path),
+            "backend": tier,
+            "model_version": model_version,
+            "model_sha256": sha256_full[:16],
         }

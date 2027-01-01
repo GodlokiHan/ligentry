@@ -1,13 +1,7 @@
 """Train Ligentry CPU/GPU pose-rescoring models on RTX 2050 and export to ONNX.
 
 Streams `.npz` shards one file at a time so peak system RAM stays under ~400 MB.
-
-Usage:
-  # Train CPU default model:
-  python -m scripts.ml.train_rescorer --tier cpu --data data/ml_shards_cd2020 --out ligentry/models/cpu_v1 --epochs 35 --grad-accum 16
-
-  # Train deeper GPU optional model:
-  python -m scripts.ml.train_rescorer --tier gpu --data data/ml_shards_cd2020 --out models/gpu_v1 --epochs 45 --grad-accum 16
+Supports both from-scratch training and warm-started domain fine-tuning.
 """
 from __future__ import annotations
 
@@ -91,6 +85,44 @@ def compute_complex_loss(
     return bce_loss + 1.5 * rank_loss + 0.25 * pkd_loss
 
 
+def _set_backbone_frozen(model: torch.nn.Module, frozen: bool) -> None:
+    backbone_modules = (model.node_in, model.edge_in, model.blocks, model.lig_pool)
+    for mod in backbone_modules:
+        for param in mod.parameters():
+            param.requires_grad = not frozen
+
+
+def _build_optimizer(
+    model: torch.nn.Module, lr: float, backbone_lr_scale: float, weight_decay: float
+) -> torch.optim.Optimizer:
+    backbone_params = []
+    head_params = []
+    for name, param in model.named_parameters():
+        if name.startswith(("head.", "vina_skip")):
+            head_params.append(param)
+        else:
+            backbone_params.append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": backbone_params, "lr": lr * backbone_lr_scale},
+            {"params": head_params, "lr": lr},
+        ],
+        weight_decay=weight_decay,
+    )
+
+
+def _load_init_checkpoint(model: torch.nn.Module, ckpt_path: Path) -> None:
+    payload = torch.load(ckpt_path, map_location="cpu")
+    state_dict = payload.get("state_dict", payload) if isinstance(payload, dict) else payload
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    log.info(
+        "Loaded init checkpoint %s (missing=%d, unexpected=%d)",
+        ckpt_path,
+        len(missing),
+        len(unexpected),
+    )
+
+
 @torch.no_grad()
 def evaluate(model: torch.nn.Module, shard_dir: Path, split: str, device: torch.device) -> dict[str, float]:
     model.eval()
@@ -169,10 +201,14 @@ def export_and_verify_onnx(model: torch.nn.Module, sample: dict[str, np.ndarray]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Ligentry pose rescorer")
+    parser = argparse.ArgumentParser(description="Train or fine-tune Ligentry pose rescorer")
     parser.add_argument("--tier", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--data", type=Path, default=Path("data/ml_shards_cd2020"))
     parser.add_argument("--out", type=Path, default=Path("ligentry/models/cpu_v1"))
+    parser.add_argument("--version", default="1.0.0")
+    parser.add_argument("--init-checkpoint", type=Path, default=None, help="Optional .pt state_dict for fine-tuning")
+    parser.add_argument("--freeze-epochs", type=int, default=0, help="Freeze MPNN backbone for N initial epochs")
+    parser.add_argument("--backbone-lr-scale", type=float, default=1.0, help="LR multiplier for backbone params")
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--grad-accum", type=int, default=16, help="Complexes per optimizer step")
@@ -191,7 +227,10 @@ def main() -> None:
     log.info("Training tier='%s' on device=%s (%d train, %d val complexes)", args.tier, device, n_train, n_val)
 
     model = build_model(args.tier).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    if args.init_checkpoint is not None:
+        _load_init_checkpoint(model, args.init_checkpoint)
+
+    optimizer = _build_optimizer(model, args.lr, args.backbone_lr_scale, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
@@ -200,6 +239,7 @@ def main() -> None:
     eval_split = "val" if n_val > 0 else "train"
 
     for epoch in range(1, args.epochs + 1):
+        _set_backbone_frozen(model, frozen=(epoch <= args.freeze_epochs))
         model.train()
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
@@ -250,6 +290,7 @@ def main() -> None:
             )
 
     assert best_state is not None
+    torch.save(best_state, args.out / "checkpoint.pt")
     model.load_state_dict(best_state)
     sample = next(iter_shard_records(args.data, "train", shuffle=False))
     onnx_path = args.out / "model.onnx"
@@ -257,12 +298,13 @@ def main() -> None:
 
     manifest = {
         "tier": args.tier,
-        "version": "1.0.0",
+        "version": args.version,
+        "init_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else None,
         "sha256": sha256,
         "size_bytes": onnx_path.stat().st_size,
         "train_complexes": n_train,
         "val_complexes": n_val,
-        "best_val_top1_rate": round(best_score, 4),
+        "best_val_composite": round(best_score, 4),
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     log.info("Saved %s (%.2f MB, sha256=%s...)", onnx_path, manifest["size_bytes"] / 1e6, sha256[:12])
