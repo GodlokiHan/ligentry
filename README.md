@@ -276,3 +276,7 @@ ligentry has no usage tracking. It contacts the network only when you run dockin
 ## License and credits
 
 Ligentry is released under the Apache-2.0 license (see `LICENSE`). It builds on AutoDock Vina, Uni-Dock, RDKit, PySide6, NumPy, SciPy, PyTorch, ONNX Runtime, Matplotlib, and the RCSB PDB and ChEMBL databases. Each has its own license, so check them before redistributing a bundled copy.
+
+<!-- ligentry-rescorer-versions -->
+### Pose Rescorer Model Versions (`cpu_v1` vs. `gpu_v1`)
+- `cpu_v1` (`ligentry/models/cpu_v1/model.onnx`) and `gpu_v1` (`~/.local/share/ligentry/models/gpu_v1/model.onnx`) are distinct ONNX checkpoints with different weight hashes; treat their score distributions and external RMSD / pKd benchmarks as separate baselines rather than expecting bit-identical scores.

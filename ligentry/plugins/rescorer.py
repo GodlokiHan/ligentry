@@ -1,6 +1,7 @@
 """Neural pose rescoring plugin (ONNX Runtime: CPU default + optional GPU pack)."""
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,12 @@ from ligentry.plugins._rescore_features import featurize_from_files
 log = logging.getLogger("ligentry.rescorer")
 
 _SESSION_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _model_sha256(path: Path | None) -> str:
+    if path is None or not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
 def _get_session(model_path: Path, tier: str):
@@ -149,4 +156,6 @@ class PoseRescorer(Plugin):
             "top_pred_pkd": round(float(pkds[best_idx]), 2),
             "poses_pdbqt": str(out_path),
             "backend": status.active_tier,
+            "model_version": f"{status.active_tier}_v1",
+            "model_sha256": _model_sha256(status.model_path),
         }
