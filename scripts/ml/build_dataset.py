@@ -1,7 +1,7 @@
 """Build leakage-free training/validation shards for Ligentry pose rescoring.
 
 Usage examples:
-  # 1. Generate 200 Ligentry-native redocking complexes (fast, exact pipeline match):
+  # 1. Generate Ligentry-native redocking complexes (fast, exact pipeline match):
   python scripts/ml/build_dataset.py --mode local-redock --out data/ml_shards --max-complexes 200
 
   # 2. Convert extracted CrossDocked2020 v1.3 subset:
@@ -9,12 +9,18 @@ Usage examples:
       --crossdocked-root data/crossdocked \
       --types-file data/crossdocked/types/it2_tt_v1.3_10p20n_train0.types \
       --out data/ml_shards --max-complexes 8000
+
+  # 3. Convert a custom PDBQT manifest (receptor/poses/crystal/exp_pkd):
+  python scripts/ml/build_dataset.py --mode pdbqt-manifest \
+      --manifest data/pdbqt_v2_manifest.json \
+      --out data/ml_shards_pdbqt_v2 --max-complexes 2000
 """
 from __future__ import annotations
 
 import argparse
 import gzip
 import hashlib
+import json
 import logging
 import random
 import re
@@ -131,12 +137,48 @@ def _resolve_crossdocked_lig(root: Path, lig_rel: str) -> tuple[Path | None, int
     return None, pose_idx
 
 
-def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42, 7)) -> list[dict]:
+def _sort_poses_by_vina(
+    pose_coords: list[np.ndarray],
+    pose_feats: list[np.ndarray],
+    vina_scores: list[float],
+    rmsds: list[float],
+) -> tuple[list[np.ndarray], list[np.ndarray], list[float], list[float]]:
+    """Order poses so index 0 is the lowest-energy (best) Vina pose."""
+    order = sorted(range(len(vina_scores)), key=lambda i: vina_scores[i])
+    return (
+        [pose_coords[i] for i in order],
+        [pose_feats[i] for i in order],
+        [vina_scores[i] for i in order],
+        [rmsds[i] for i in order],
+    )
+
+
+def _extract_pdbqt_vina_scores(pdbqt_text: str, n_models: int) -> list[float]:
+    scores = [0.0] * n_models
+    model_idx = -1
+    for line in pdbqt_text.splitlines():
+        if line.startswith("MODEL"):
+            model_idx += 1
+        elif line.startswith("REMARK VINA RESULT") and 0 <= model_idx < n_models:
+            parts = line.split()
+            if len(parts) >= 4:
+                try:
+                    scores[model_idx] = float(parts[3])
+                except ValueError:
+                    scores[model_idx] = 0.0
+    return scores
+
+
+def build_local_redock_samples(
+    pdb_ids: list[str], seeds: tuple[int, ...] = (42, 7)
+) -> tuple[list[dict], list[dict]]:
     """Run Ligentry's own docking pipeline on non-benchmark PDBs to generate exact training poses."""
     samples: list[dict] = []
+    skipped: list[dict] = []
     for pdb_id in pdb_ids:
         pdb_id = pdb_id.upper()
         if pdb_id in EXCLUDED_PDBS:
+            skipped.append({"id": pdb_id, "reason": "excluded_benchmark_pdb"})
             continue
         with tempfile.TemporaryDirectory(prefix=f"lig_ml_{pdb_id}_") as tmp:
             workdir = Path(tmp)
@@ -146,9 +188,11 @@ def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42,
                 resname = pocket.ligand_resname
                 crystal_atoms = _crystal_ligand_atoms(pdb_file, resname)
                 if not (6 <= len(crystal_atoms) <= 75):
+                    skipped.append({"id": pdb_id, "reason": "ligand_atom_count"})
                     continue
                 template = _template_from_smiles(_fetch_ccd_smiles(resname))
                 if template.GetNumHeavyAtoms() != len(crystal_atoms):
+                    skipped.append({"id": pdb_id, "reason": "template_atom_mismatch"})
                     continue
                 crystal = _mol_from_atoms(crystal_atoms, template)
                 Chem.AssignStereochemistryFrom3D(crystal)
@@ -157,9 +201,13 @@ def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42,
                 rec_out = get_plugin("receptor_prep").run(
                     {"receptor_pdb": str(pocket.receptor_pdb)}, workdir
                 )
-                rec_coords, rec_feats = parse_pdbqt_atoms(
+                rec_parsed = parse_pdbqt_atoms(
                     Path(rec_out["receptor_pdbqt"]).read_text(), is_ligand=False
-                )[0]
+                )
+                if not rec_parsed:
+                    skipped.append({"id": pdb_id, "reason": "empty_receptor_pdbqt"})
+                    continue
+                rec_coords, rec_feats = rec_parsed[0]
 
                 for seed in seeds:
                     lig_out = get_plugin("ligand_prep").run(
@@ -182,6 +230,7 @@ def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42,
                     models, scores = _pose_models(str(poses_path))
                     pose_parsed = parse_pdbqt_atoms(poses_path.read_text(), is_ligand=True)
                     if len(models) < 2 or len(models) != len(pose_parsed):
+                        skipped.append({"id": f"{pdb_id}_s{seed}", "reason": "pose_parse_mismatch"})
                         continue
 
                     rmsds = []
@@ -190,18 +239,19 @@ def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42,
                         rmsds.append(float(rdMolAlign.CalcRMS(pose_mol, crystal)))
 
                     if min(rmsds) > 2.0 or max(rmsds) < 2.5:
+                        skipped.append({"id": f"{pdb_id}_s{seed}", "reason": "rmsd_spread_filter"})
                         continue
 
-                    feats = featurize_pose_batch(
-                        rec_coords,
-                        rec_feats,
+                    p_coords, p_feats, v_sorted, r_sorted = _sort_poses_by_vina(
                         [p[0] for p in pose_parsed],
                         [p[1] for p in pose_parsed],
-                        scores,
+                        [float(s) for s in scores],
+                        rmsds,
                     )
-                    feats["rmsds"] = np.asarray(rmsds, dtype=np.float32)[:, None]
-                    feats["pkd"] = np.zeros((len(rmsds), 1), dtype=np.float32)
-                    feats["has_pkd"] = np.zeros((len(rmsds), 1), dtype=np.float32)
+                    feats = featurize_pose_batch(rec_coords, rec_feats, p_coords, p_feats, v_sorted)
+                    feats["rmsds"] = np.asarray(r_sorted, dtype=np.float32)[:, None]
+                    feats["pkd"] = np.zeros((len(r_sorted), 1), dtype=np.float32)
+                    feats["has_pkd"] = np.zeros((len(r_sorted), 1), dtype=np.float32)
                     feats["split"] = _assign_split(pdb_id)
                     feats["complex_id"] = f"{pdb_id}_{resname}_s{seed}"
                     samples.append(feats)
@@ -210,18 +260,19 @@ def build_local_redock_samples(pdb_ids: list[str], seeds: tuple[int, ...] = (42,
                         feats["complex_id"], len(rmsds), min(rmsds),
                     )
             except Exception as exc:
+                skipped.append({"id": pdb_id, "reason": str(exc)})
                 log.debug("Skipped %s: %s", pdb_id, exc)
-    return samples
+    return samples, skipped
 
 
 def build_crossdocked_samples(
     root: Path, types_file: Path, max_complexes: int
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     """Group CrossDocked2020 .types entries by (receptor_pdb, ligand_sdf) and featurize poses."""
-    # (rec_pdb_str, lig_sdf_str) -> list of (pose_idx, label, pkd, rmsd, vina_score)
     grouped: dict[tuple[str, str], list[tuple[int, int, float, float, float]]] = {}
     rec_cache: dict[str, Path | None] = {}
     lig_cache: dict[str, tuple[Path | None, int]] = {}
+    skipped: list[dict] = []
 
     log.info("Indexing CrossDocked2020 types file %s ...", types_file)
     with open(types_file) as fh:
@@ -265,7 +316,6 @@ def build_crossdocked_samples(
     keys = list(grouped.keys())
     random.Random(42).shuffle(keys)
 
-    # Cache parsed receptor coordinates across ligands docked into the same receptor
     parsed_receptors: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     samples: list[dict] = []
 
@@ -288,11 +338,14 @@ def build_crossdocked_samples(
                     if rec_path.suffix == ".gz"
                     else rec_path.read_text()
                 )
-                parsed_receptors[rec_str] = (
-                    parse_pdbqt_atoms(rec_text, is_ligand=False)[0]
+                rec_parsed = (
+                    parse_pdbqt_atoms(rec_text, is_ligand=False)
                     if ".pdbqt" in rec_path.name
-                    else parse_pdb_receptor(rec_text)
+                    else [parse_pdb_receptor(rec_text)]
                 )
+                if not rec_parsed:
+                    continue
+                parsed_receptors[rec_str] = rec_parsed[0]
             rec_coords, rec_feats = parsed_receptors[rec_str]
 
             sdf_bytes = (
@@ -320,28 +373,130 @@ def build_crossdocked_samples(
             if len(pose_coords) < 3 or min(valid_rmsds) > 2.0 or max(valid_rmsds) < 2.5:
                 continue
 
-            feats = featurize_pose_batch(
-                rec_coords, rec_feats, pose_coords, pose_feats, valid_vinas
+            p_coords, p_feats, v_sorted, r_sorted = _sort_poses_by_vina(
+                pose_coords, pose_feats, valid_vinas, valid_rmsds
             )
-            feats["rmsds"] = np.asarray(valid_rmsds, dtype=np.float32)[:, None]
+            feats = featurize_pose_batch(rec_coords, rec_feats, p_coords, p_feats, v_sorted)
+            feats["rmsds"] = np.asarray(r_sorted, dtype=np.float32)[:, None]
             pkd_arr = np.asarray(valid_pkds, dtype=np.float32)[:, None]
-            feats["pkd"] = pkd_arr
-            feats["has_pkd"] = (pkd_arr > 0.0).astype(np.float32)
+            # Sort pkd/has_pkd alongside poses
+            order = sorted(range(len(valid_vinas)), key=lambda i: valid_vinas[i])
+            pkd_sorted = pkd_arr[order]
+            feats["pkd"] = pkd_sorted
+            feats["has_pkd"] = (pkd_sorted > 0.0).astype(np.float32)
             pocket_cluster = rec_path.parent.name
             feats["split"] = _assign_split(pocket_cluster)
             feats["complex_id"] = f"{pocket_cluster}_{lig_path.stem}"
             samples.append(feats)
             if len(samples) % 250 == 0:
                 log.info("Featurized %d / %d complexes ...", len(samples), max_complexes)
-        except Exception:
+        except Exception as exc:
+            skipped.append({"id": f"{rec_path.name}:{lig_path.name}", "reason": str(exc)})
             continue
-    return samples
+    return samples, skipped
 
 
-def save_shards(samples: list[dict], out_dir: Path, shard_size: int = 128) -> None:
+def build_pdbqt_manifest_samples(
+    manifest_path: Path, max_complexes: int
+) -> tuple[list[dict], list[dict]]:
+    """Build shards from a JSON manifest of PDBQT receptors, poses, and optional crystal ligands."""
+    entries = json.loads(manifest_path.read_text())
+    base_dir = manifest_path.parent
+    samples: list[dict] = []
+    skipped: list[dict] = []
+
+    for entry in entries:
+        if len(samples) >= max_complexes:
+            break
+        cid = str(entry["id"])
+        pdb_code = cid[:4].upper()
+        if pdb_code in EXCLUDED_PDBS:
+            skipped.append({"id": cid, "reason": "excluded_benchmark_pdb"})
+            continue
+
+        rec_path = (base_dir / entry["receptor_pdbqt"]).resolve()
+        poses_path = (base_dir / entry["poses_pdbqt"]).resolve()
+        if not rec_path.is_file() or not poses_path.is_file():
+            skipped.append({"id": cid, "reason": "missing_receptor_or_poses"})
+            log.warning("Skipping %s: missing receptor or poses PDBQT", cid)
+            continue
+
+        try:
+            rec_parsed = parse_pdbqt_atoms(rec_path.read_text(), is_ligand=False)
+            if not rec_parsed:
+                skipped.append({"id": cid, "reason": "empty_receptor_pdbqt"})
+                continue
+            rec_coords, rec_feats = rec_parsed[0]
+
+            poses_text = poses_path.read_text()
+            pose_parsed = parse_pdbqt_atoms(poses_text, is_ligand=True)
+            if len(pose_parsed) < 2:
+                skipped.append({"id": cid, "reason": "insufficient_poses"})
+                continue
+
+            vina_scores = _extract_pdbqt_vina_scores(poses_text, len(pose_parsed))
+            xtal_raw = entry.get("crystal_ligand")
+            if xtal_raw:
+                xtal_path = (base_dir / xtal_raw).resolve()
+                if not xtal_path.is_file():
+                    skipped.append({"id": cid, "reason": "missing_crystal_ligand"})
+                    continue
+                xtal_models = parse_pdbqt_atoms(xtal_path.read_text(), is_ligand=True)
+                if not xtal_models:
+                    skipped.append({"id": cid, "reason": "empty_crystal_ligand"})
+                    continue
+                xtal_xyz = xtal_models[0][0]
+                rmsds = [
+                    float(np.sqrt(np.mean(np.sum((p[0] - xtal_xyz) ** 2, axis=1))))
+                    if p[0].shape == xtal_xyz.shape
+                    else 99.0
+                    for p in pose_parsed
+                ]
+            else:
+                rmsds = [0.0 if i == 0 else 5.0 for i in range(len(pose_parsed))]
+
+            p_coords, p_feats, v_sorted, r_sorted = _sort_poses_by_vina(
+                [p[0] for p in pose_parsed],
+                [p[1] for p in pose_parsed],
+                vina_scores,
+                rmsds,
+            )
+            feats = featurize_pose_batch(rec_coords, rec_feats, p_coords, p_feats, v_sorted)
+            feats["rmsds"] = np.asarray(r_sorted, dtype=np.float32)[:, None]
+
+            exp_pkd = entry.get("exp_pkd")
+            if exp_pkd is not None:
+                feats["pkd"] = np.full((len(r_sorted), 1), float(exp_pkd), dtype=np.float32)
+                feats["has_pkd"] = np.ones((len(r_sorted), 1), dtype=np.float32)
+            else:
+                feats["pkd"] = np.zeros((len(r_sorted), 1), dtype=np.float32)
+                feats["has_pkd"] = np.zeros((len(r_sorted), 1), dtype=np.float32)
+
+            group_key = str(entry.get("cluster_id") or pdb_code)
+            feats["split"] = _assign_split(group_key)
+            feats["complex_id"] = cid
+            samples.append(feats)
+        except Exception as exc:
+            skipped.append({"id": cid, "reason": str(exc)})
+            log.warning("Skipped %s: %s", cid, exc)
+
+    return samples, skipped
+
+
+def save_shards(
+    samples: list[dict],
+    skipped: list[dict],
+    out_dir: Path,
+    mode: str,
+    manifest_path: Path | None = None,
+    shard_size: int = 128,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    split_counts: dict[str, int] = {}
+
     for split in ("train", "val"):
         split_samples = [s for s in samples if s["split"] == split]
+        split_counts[split] = len(split_samples)
         log.info("Saving %d complexes to %s split...", len(split_samples), split)
         for start in range(0, len(split_samples), shard_size):
             chunk = split_samples[start : start + shard_size]
@@ -364,25 +519,60 @@ def save_shards(samples: list[dict], out_dir: Path, shard_size: int = 128) -> No
                 complex_ptr=np.asarray(complex_ptr, dtype=np.int64),
             )
 
+    manifest_sha256 = None
+    if manifest_path is not None and manifest_path.is_file():
+        manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+    audit = {
+        "mode": mode,
+        "manifest": str(manifest_path) if manifest_path else None,
+        "manifest_sha256": manifest_sha256,
+        "excluded_benchmark_pdbs": sorted(EXCLUDED_PDBS),
+        "total_complexes": len(samples),
+        "splits": split_counts,
+        "skipped_count": len(skipped),
+        "skipped_sample": skipped[:50],
+    }
+    (out_dir / "manifest_written.json").write_text(json.dumps(audit, indent=2))
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build Ligentry pose-rescorer dataset shards")
-    parser.add_argument("--mode", choices=("local-redock", "crossdocked"), required=True)
+    parser.add_argument(
+        "--mode", choices=("local-redock", "crossdocked", "pdbqt-manifest"), required=True
+    )
     parser.add_argument("--out", type=Path, default=Path("data/ml_shards"))
     parser.add_argument("--max-complexes", type=int, default=100)
+    parser.add_argument("--shard-size", type=int, default=128)
     parser.add_argument("--crossdocked-root", type=Path, default=None)
     parser.add_argument("--types-file", type=Path, default=None)
+    parser.add_argument("--manifest", type=Path, default=None)
     args = parser.parse_args()
 
     if args.mode == "local-redock":
-        samples = build_local_redock_samples(CURATED_TRAIN_PDBS[: args.max_complexes])
-    else:
+        samples, skipped = build_local_redock_samples(CURATED_TRAIN_PDBS[: args.max_complexes])
+    elif args.mode == "crossdocked":
         if not args.crossdocked_root or not args.types_file:
             parser.error("--crossdocked-root and --types-file are required for crossdocked mode")
-        samples = build_crossdocked_samples(args.crossdocked_root, args.types_file, args.max_complexes)
+        samples, skipped = build_crossdocked_samples(
+            args.crossdocked_root, args.types_file, args.max_complexes
+        )
+    else:
+        if not args.manifest:
+            parser.error("--manifest is required for pdbqt-manifest mode")
+        samples, skipped = build_pdbqt_manifest_samples(args.manifest, args.max_complexes)
 
-    save_shards(samples, args.out)
-    log.info("Done. Total complexes saved: %d", len(samples))
+    save_shards(
+        samples,
+        skipped,
+        args.out,
+        mode=args.mode,
+        manifest_path=args.manifest,
+        shard_size=args.shard_size,
+    )
+    log.info(
+        "Done. Total complexes saved: %d (skipped: %d)", len(samples), len(skipped)
+    )
 
 
 if __name__ == "__main__":
