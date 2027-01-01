@@ -12,3 +12,6 @@ data/
 # Local Windows porting audit artifacts
 audit_windows.json
 scripts/audit_windows.py
+
+#validation
+validation/
