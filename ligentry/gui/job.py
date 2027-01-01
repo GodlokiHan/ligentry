@@ -9,6 +9,8 @@ import sys
 import traceback
 from pathlib import Path
 
+from ligentry.plugins.ligand_prep import DEFAULT_PH
+
 STOP_FILE = "STOP"
 
 
@@ -122,6 +124,9 @@ def main(argv: list[str] | None = None, *, run=None, fetch=None) -> int:
         if run is None:
             from ligentry.workflows.docking import run_docking as run
         stop_path = workdir / STOP_FILE
+        raw_ph = spec["ph"] if "ph" in spec else DEFAULT_PH
+        ph_val = None if raw_ph is None else float(raw_ph)
+        keep_hetatms = spec.get("keep_hetatms") or None
         run(
             pdb_id,
             ligands,
@@ -129,6 +134,11 @@ def main(argv: list[str] | None = None, *, run=None, fetch=None) -> int:
             exhaustiveness=int(spec.get("exhaustiveness", 8)),
             enumerate_stereo=bool(spec.get("enumerate_stereo", True)),
             max_isomers=int(spec.get("max_isomers", 8)),
+            ph=ph_val,
+            enumerate_tautomers=bool(spec.get("enumerate_tautomers", False)),
+            keep_waters=bool(spec.get("keep_waters", False)),
+            keep_metals=bool(spec.get("keep_metals", False)),
+            keep_hetatms=keep_hetatms,
             should_stop=stop_path.exists,
             rescore=bool(spec.get("rescore", True)),
             rescore_device=str(spec.get("rescore_device", "auto")),

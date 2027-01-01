@@ -12,10 +12,11 @@ import psutil
 from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter, QStyle,
-    QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
+    QVBoxLayout, QWidget,
 )
 
 from ligentry.core.model_manager import get_model_status
@@ -24,6 +25,7 @@ from ligentry.gui.models_dialog import AIModelsDialog
 from ligentry.gui.pkpd_window import PKPDWindow
 from ligentry.gui.theme import apply_theme
 from ligentry.gui.viewer import MolViewer
+from ligentry.plugins.ligand_prep import DEFAULT_PH
 
 _PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]")  # "[3/20] name" from the docking log
 
@@ -101,6 +103,56 @@ class MainWindow(QMainWindow):
         target_form.addRow("Library file", lib_row)
         target_form.addRow("Max ligands", self.n_spin)
         target_form.addRow("Ligand SMILES", self.smiles_edit)
+
+        # ---- Chemistry & Receptor card ----------------------------------------
+        self.protonate_check = QCheckBox("Protonate at pH")
+        self.protonate_check.setChecked(True)
+        self.protonate_check.setToolTip(
+            "Adjust ionizable ligand groups to the dominant protonation state at target pH"
+        )
+        self.ph_spin = QDoubleSpinBox()
+        self.ph_spin.setRange(0.0, 14.0)
+        self.ph_spin.setSingleStep(0.1)
+        self.ph_spin.setDecimals(1)
+        self.ph_spin.setValue(DEFAULT_PH)
+        self.protonate_check.toggled.connect(self.ph_spin.setEnabled)
+
+        ph_row = QHBoxLayout()
+        ph_row.addWidget(self.protonate_check)
+        ph_row.addWidget(self.ph_spin)
+        ph_row.addStretch(1)
+
+        self.tautomers_check = QCheckBox("Enumerate tautomers")
+        self.tautomers_check.setChecked(False)
+        self.tautomers_check.setToolTip(
+            "Generate tautomers per ligand before 3D embedding (capped by Max isomers)"
+        )
+
+        self.keep_waters_check = QCheckBox("Keep pocket waters (<= 5 A)")
+        self.keep_waters_check.setChecked(False)
+        self.keep_waters_check.setToolTip(
+            "Retain conserved water molecules within 5 A of the native ligand"
+        )
+
+        self.keep_metals_check = QCheckBox("Keep metal ions (ZN, MG, FE, ...)")
+        self.keep_metals_check.setChecked(False)
+        self.keep_metals_check.setToolTip(
+            "Retain catalytic or structural metal ions in the receptor"
+        )
+
+        self.keep_hetatms_edit = QLineEdit()
+        self.keep_hetatms_edit.setPlaceholderText("e.g. HEM, A:HOH:301")
+        self.keep_hetatms_edit.setToolTip(
+            "Comma- or space-separated HETATM residue names or CHAIN:RESNAME[:RESSEQ] selectors"
+        )
+
+        chem_box = QGroupBox("Chemistry && Receptor")
+        chem_form = QFormLayout(chem_box)
+        chem_form.addRow("Protonation", ph_row)
+        chem_form.addRow("Tautomers", self.tautomers_check)
+        chem_form.addRow("Waters", self.keep_waters_check)
+        chem_form.addRow("Metals", self.keep_metals_check)
+        chem_form.addRow("Keep HETATMs", self.keep_hetatms_edit)
 
         # ---- Docking & AI Settings card ---------------------------------------
         self.engine_combo = QComboBox()
@@ -202,6 +254,7 @@ class MainWindow(QMainWindow):
         sidebar_lay = QVBoxLayout(sidebar_content)
         sidebar_lay.setContentsMargins(6, 6, 6, 6)
         sidebar_lay.addWidget(target_box)
+        sidebar_lay.addWidget(chem_box)
         sidebar_lay.addWidget(settings_box)
         sidebar_lay.addLayout(buttons)
         sidebar_lay.addWidget(self.progress)
@@ -792,6 +845,8 @@ class MainWindow(QMainWindow):
 
     def _launch_job(self, chembl: str, smiles_text: str) -> bool:
         """Start docking in a separate process so the window never shares a GIL with Vina."""
+        raw_het = self.keep_hetatms_edit.text().strip()
+        keep_hetatms = [tok for tok in re.split(r"[\s,]+", raw_het) if tok] if raw_het else []
         spec = {
             "pdb_id": self.pdb_id,
             "chembl_target": chembl,
@@ -802,6 +857,11 @@ class MainWindow(QMainWindow):
             "workdir": str(self.workdir.resolve()),
             "enumerate_stereo": self.stereo_check.isChecked(),
             "max_isomers": self.iso_spin.value(),
+            "ph": self.ph_spin.value() if self.protonate_check.isChecked() else None,
+            "enumerate_tautomers": self.tautomers_check.isChecked(),
+            "keep_waters": self.keep_waters_check.isChecked(),
+            "keep_metals": self.keep_metals_check.isChecked(),
+            "keep_hetatms": keep_hetatms,
             "rescore": self.rescore_check.isChecked(),
             "rescore_device": self.device_combo.currentData(),
             "engine": self.engine_combo.currentData(),
