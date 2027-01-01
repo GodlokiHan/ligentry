@@ -249,23 +249,34 @@ class MainWindow(QMainWindow):
         self.log.setMaximumBlockCount(2000)
         self.log.setMaximumHeight(130)
 
-        # Scrollable left config sidebar
+        # Scrollable config cards on top, pinned run controls at the bottom
         sidebar_content = QWidget()
         sidebar_lay = QVBoxLayout(sidebar_content)
         sidebar_lay.setContentsMargins(6, 6, 6, 6)
         sidebar_lay.addWidget(target_box)
         sidebar_lay.addWidget(chem_box)
         sidebar_lay.addWidget(settings_box)
-        sidebar_lay.addLayout(buttons)
-        sidebar_lay.addWidget(self.progress)
-        sidebar_lay.addLayout(times)
-        sidebar_lay.addWidget(self.cpu_bar)
         sidebar_lay.addStretch(1)
 
-        sidebar = QScrollArea()
-        sidebar.setWidgetResizable(True)
-        sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        sidebar.setWidget(sidebar_content)
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.setWidget(sidebar_content)
+
+        pinned_controls = QWidget()
+        pinned_lay = QVBoxLayout(pinned_controls)
+        pinned_lay.setContentsMargins(6, 6, 6, 6)
+        pinned_lay.addLayout(buttons)
+        pinned_lay.addWidget(self.progress)
+        pinned_lay.addLayout(times)
+        pinned_lay.addWidget(self.cpu_bar)
+
+        sidebar = QWidget()
+        sidebar_outer = QVBoxLayout(sidebar)
+        sidebar_outer.setContentsMargins(0, 0, 0, 0)
+        sidebar_outer.setSpacing(0)
+        sidebar_outer.addWidget(sidebar_scroll, 1)
+        sidebar_outer.addWidget(pinned_controls, 0)
         sidebar.setMinimumWidth(420)
 
         # Right side: 3D viewer on top, results table + log below
