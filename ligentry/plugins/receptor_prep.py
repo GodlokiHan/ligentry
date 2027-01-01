@@ -4,8 +4,9 @@ Replaces the external Open Babel dependency by combining:
 - Option A: Standard amino-acid template charges, pH 7.4 protonation states,
   and 3D polar-hydrogen placement for protein residues.
 - Option B: RDKit-based 3D hydrogen placement and Gasteiger partial charges
-  for non-standard HETATM groups (such as retained cofactors), with a safe
-  fallback if an unusual HETATM cannot be sanitized by RDKit.
+  for non-standard HETATM groups (such as retained cofactors), deterministic
+  handling for conserved waters and metal ions, and a safe fallback if an
+  unusual HETATM cannot be sanitized by RDKit.
 """
 from __future__ import annotations
 
@@ -118,6 +119,7 @@ POLAR_H_SPECS: Dict[str, List[Tuple[str, str, float, float, str, Tuple[str, ...]
 }
 
 METAL_ELEMENTS = {"ZN", "MG", "CA", "FE", "MN", "CU", "NA", "K", "CO", "NI"}
+WATER_RESNAMES = {"HOH", "WAT", "DOD"}
 
 
 @dataclass
@@ -302,12 +304,56 @@ def _format_pdbqt_line(serial: int, atom: AtomRecord) -> str:
 
 
 def _prepare_hetatm_with_rdkit(res_atoms: List[AtomRecord]) -> List[AtomRecord]:
-    """Option B helper: add 3D hydrogens and Gasteiger charges for HETATM groups."""
+    """Option B helper: handle metals, conserved waters, and RDKit cofactors."""
     if len(res_atoms) == 1 and res_atoms[0].element in METAL_ELEMENTS:
         metal = res_atoms[0]
         metal.charge = 2.0 if metal.element in {"ZN", "MG", "CA", "FE", "MN", "CU"} else 1.0
         metal.ad_type = _assign_autodock_type(metal)
         return [metal]
+
+    if res_atoms[0].resname.upper() in WATER_RESNAMES:
+        oxy = next((a for a in res_atoms if a.element == "O"), res_atoms[0])
+        oxy.charge = -0.410
+        oxy.ad_type = "OA"
+        # Place two polar hydrogens (0.96 A, ~104.5 deg H-O-H angle)
+        half_ang = math.radians(52.25)
+        h1_coord = oxy.coord + 0.96 * np.array([math.sin(half_ang), math.cos(half_ang), 0.0])
+        h2_coord = oxy.coord + 0.96 * np.array([-math.sin(half_ang), math.cos(half_ang), 0.0])
+        return [
+            oxy,
+            AtomRecord(
+                record="HETATM",
+                serial=0,
+                name="H1",
+                altloc=" ",
+                resname=oxy.resname,
+                chain=oxy.chain,
+                resseq=oxy.resseq,
+                icode=oxy.icode,
+                coord=h1_coord,
+                occupancy=oxy.occupancy,
+                temp_factor=oxy.temp_factor,
+                element="H",
+                charge=0.205,
+                ad_type="HD",
+            ),
+            AtomRecord(
+                record="HETATM",
+                serial=0,
+                name="H2",
+                altloc=" ",
+                resname=oxy.resname,
+                chain=oxy.chain,
+                resseq=oxy.resseq,
+                icode=oxy.icode,
+                coord=h2_coord,
+                occupancy=oxy.occupancy,
+                temp_factor=oxy.temp_factor,
+                element="H",
+                charge=0.205,
+                ad_type="HD",
+            ),
+        ]
 
     try:
         from rdkit import Chem
@@ -414,7 +460,7 @@ def prepare_receptor_pdbqt(receptor_pdb: Path, out_pdbqt: Path, ph: float = 7.4)
         resname = res_atoms[0].resname.upper()
         chain = res_atoms[0].chain
 
-        # Route non-standard HETATM groups through Option B (RDKit)
+        # Route non-standard HETATM groups through Option B (metals, waters, RDKit cofactors)
         if res_atoms[0].record == "HETATM" and resname not in STANDARD_RESIDUES:
             output_atoms.extend(_prepare_hetatm_with_rdkit(res_atoms))
             continue

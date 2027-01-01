@@ -55,6 +55,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Enumerate tautomers per ligand before 3D embedding",
     )
     dock.add_argument(
+        "--keep-waters",
+        action="store_true",
+        help="Retain conserved water molecules within 5 A of the native ligand",
+    )
+    dock.add_argument(
+        "--keep-metals",
+        action="store_true",
+        help="Retain catalytic/structural metal ions (ZN, MG, FE, CA, etc.) in the receptor",
+    )
+    dock.add_argument(
+        "--keep-hetatm",
+        nargs="+",
+        dest="keep_hetatms",
+        help="Retain specific HETATM residue names or CHAIN:RESNAME[:RESSEQ] selectors, e.g. HEM A:HOH:301",
+    )
+    dock.add_argument(
         "--engine",
         choices=["auto", "cpu", "gpu", "vina", "unidock"],
         default="auto",
@@ -170,6 +186,9 @@ def main(argv: list[str] | None = None) -> int:
         exhaustiveness=args.exhaustiveness,
         ph=target_ph,
         enumerate_tautomers=args.tautomers,
+        keep_waters=args.keep_waters,
+        keep_metals=args.keep_metals,
+        keep_hetatms=args.keep_hetatms,
         engine=args.engine,
     )
 

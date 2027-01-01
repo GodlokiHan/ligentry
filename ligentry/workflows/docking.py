@@ -31,7 +31,7 @@ CSV_FIELDS = [
 
 
 def _is_on_battery() -> bool:
-    """Returns True if running on battery power (unplugged)."""
+    """Return True if running on battery power (unplugged)."""
     try:
         import psutil
 
@@ -88,6 +88,9 @@ def run_docking(
     max_isomers: int = DEFAULT_MAX_ISOMERS,
     ph: float | None = DEFAULT_PH,
     enumerate_tautomers: bool = False,
+    keep_waters: bool = False,
+    keep_metals: bool = False,
+    keep_hetatms: list[str] | None = None,
     should_stop: Callable[[], bool] | None = None,
     rescore: bool = True,
     rescore_device: str = "auto",
@@ -103,11 +106,20 @@ def run_docking(
 
     log.info("Downloading %s", pdb_id)
     pdb_file = download_pdb(pdb_id, workdir)
-    pocket = extract_pocket(pdb_file, workdir, ligand_resname, padding)
+    pocket_kwargs: dict[str, object] = {}
+    if keep_waters:
+        pocket_kwargs["keep_waters"] = True
+    if keep_metals:
+        pocket_kwargs["keep_metals"] = True
+    if keep_hetatms:
+        pocket_kwargs["keep_hetatms"] = keep_hetatms
+    pocket = extract_pocket(pdb_file, workdir, ligand_resname, padding, **pocket_kwargs)
     log.info(
         "Pocket from native ligand %s: center=%s size=%s",
         pocket.ligand_resname, pocket.center, pocket.size,
     )
+    if pocket_kwargs:
+        log.info("Receptor HETATM retention: %s", pocket_kwargs)
 
     receptor = get_plugin("receptor_prep").run({"receptor_pdb": str(pocket.receptor_pdb)}, workdir)
     docker, active_engine = _resolve_docking_plugin(
