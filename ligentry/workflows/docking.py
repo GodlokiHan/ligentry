@@ -62,6 +62,51 @@ def _resolve_docking_plugin(engine: str = "auto", *, prefer_cpu_on_battery: bool
         return get_plugin("vina"), "vina"
 
 
+def _resolve_openmm_refiner():
+    try:
+        refiner = get_plugin("openmm_refiner")
+    except Exception as exc:
+        log.warning("OpenMM refiner plugin unavailable, skipping refinement: %s", exc)
+        return None
+    missing = refiner.check_deps()
+    if missing:
+        log.warning(
+            "OpenMM refiner missing dependencies (%s), skipping refinement",
+            ", ".join(missing),
+        )
+        return None
+    return refiner
+
+
+def _apply_openmm_refinement(
+    refiner,
+    *,
+    poses_path: Path,
+    smiles: str,
+    workdir: Path,
+    device: str,
+    top_k: int,
+    restraint_k: float,
+    label: str,
+) -> None:
+    if refiner is None:
+        return
+    try:
+        refiner.run(
+            {
+                "poses_pdbqt": str(poses_path),
+                "out_pdbqt": str(poses_path),
+                "smiles": smiles,
+                "device": device,
+                "top_k": top_k,
+                "restraint_kj_mol_nm2": restraint_k,
+            },
+            workdir,
+        )
+    except Exception as exc:
+        log.warning("  OpenMM refinement failed for %s: %s", label, exc)
+
+
 def _prep_one_task(task: tuple[int, int, str, str]) -> tuple[int, int, str, str | None, str | None]:
     """Worker function for parallel 3D ligand preparation (RDKit + pure Python)."""
     lig_idx, iso_idx, iso_smiles, out_pdbqt_path = task
@@ -94,6 +139,9 @@ def run_docking(
     should_stop: Callable[[], bool] | None = None,
     rescore: bool = True,
     rescore_device: str = "auto",
+    refine_openmm: bool = False,
+    refine_top_k: int = 3,
+    refine_restraint_k: float = 500.0,
     engine: str = "auto",
     batch_size: int = 256,
 ) -> list[dict]:
@@ -130,6 +178,13 @@ def run_docking(
         log.info("Protonation target pH: %.2f (tautomers=%s)", ph, enumerate_tautomers)
     elif enumerate_tautomers:
         log.info("Protonation target pH: neutral/input (tautomers=True)")
+
+    refiner = _resolve_openmm_refiner() if refine_openmm else None
+    if refiner is not None:
+        log.info(
+            "OpenMM pose refinement enabled (top_k=%d, restraint_k=%.1f)",
+            refine_top_k, refine_restraint_k,
+        )
 
     rescorer = None
     if rescore:
@@ -251,6 +306,17 @@ def run_docking(
                     ai_s: float | None = None
                     pkd_s: float | None = None
 
+                    _apply_openmm_refinement(
+                        refiner,
+                        poses_path=out_p,
+                        smiles=iso_smi,
+                        workdir=workdir,
+                        device=rescore_device,
+                        top_k=refine_top_k,
+                        restraint_k=refine_restraint_k,
+                        label=m["name"],
+                    )
+
                     if rescorer is not None:
                         try:
                             rs = rescorer.run(
@@ -351,6 +417,17 @@ def run_docking(
                         vina_score = float(result["score"])
                         ai_score: float | None = None
                         pred_pkd: float | None = None
+
+                        _apply_openmm_refinement(
+                            refiner,
+                            poses_path=pose_path,
+                            smiles=iso,
+                            workdir=workdir,
+                            device=rescore_device,
+                            top_k=refine_top_k,
+                            restraint_k=refine_restraint_k,
+                            label=name,
+                        )
 
                         if rescorer is not None:
                             try:
