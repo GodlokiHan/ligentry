@@ -1,0 +1,10 @@
+{
+  "tier": "cpu",
+  "version": "2.0.0-distill",
+  "distilled_from": "onnx_v1",
+  "sha256": "5a46ad25d54bd647930771dcbdf7e7bf7379761d6abe6253f5e845a2928f176e",
+  "size_bytes": 25004,
+  "train_complexes": 5210,
+  "val_complexes": 790,
+  "best_val_composite": 0.7313
+}
