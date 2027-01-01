@@ -9,7 +9,7 @@ from pathlib import Path
 import ligentry.plugins  # noqa: F401
 from ligentry.core.plugin import list_plugins
 from ligentry.data.chembl import fetch_actives
-from ligentry.plugins.ligand_prep import DEFAULT_PH
+from ligentry.plugins.ligand_prep import DEFAULT_MAX_ISOMERS, DEFAULT_PH
 from ligentry.workflows.benchmark import run_benchmark
 from ligentry.workflows.docking import run_docking
 from ligentry.workflows.redock import run_redock
@@ -53,6 +53,18 @@ def main(argv: list[str] | None = None) -> int:
         "--tautomers",
         action="store_true",
         help="Enumerate tautomers per ligand before 3D embedding",
+    )
+    dock.add_argument(
+        "--enumerate-stereo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enumerate unspecified stereocentres (default: enabled)",
+    )
+    dock.add_argument(
+        "--max-isomers",
+        type=int,
+        default=DEFAULT_MAX_ISOMERS,
+        help=f"Maximum stereoisomers/tautomers per ligand (default: {DEFAULT_MAX_ISOMERS})",
     )
     dock.add_argument(
         "--keep-waters",
@@ -184,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
         args.pdb, ligands, args.out,
         ligand_resname=args.ligand_resname,
         exhaustiveness=args.exhaustiveness,
+        enumerate_stereo=args.enumerate_stereo,
+        max_isomers=args.max_isomers,
         ph=target_ph,
         enumerate_tautomers=args.tautomers,
         keep_waters=args.keep_waters,
